@@ -1,0 +1,11 @@
+bin/
+obj/
+*.db
+*.db-shm
+*.db-wal
+audit-*.png
+.devDevinSucks*
+node_modules/
+*.log
+.vs/
+*.png

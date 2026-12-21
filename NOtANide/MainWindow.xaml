@@ -1,0 +1,18 @@
+﻿<Window x:Class="NOtANide.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="NOtANide" Width="1560" Height="960"
+        MinWidth="700" MinHeight="420"
+        WindowStyle="None"
+        Background="#0f0f11">
+    <WindowChrome.WindowChrome>
+        <!-- borderless; the HTML topbar is the caption (app-region: drag).
+             ResizeBorderThickness keeps edge-resize + Aero Snap alive. -->
+        <WindowChrome CaptionHeight="0" ResizeBorderThickness="6"
+                      UseAeroCaptionButtons="False" GlassFrameThickness="0"/>
+    </WindowChrome.WindowChrome>
+    <Grid>
+        <wv2:WebView2 x:Name="Web" />
+    </Grid>
+</Window>

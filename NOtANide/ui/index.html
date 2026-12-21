@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NOtANide</title>
+<link rel="stylesheet" href="app.css?v=59">
+</head>
+<body>
+<div id="topbar">
+  <div class="tb-left">
+    <button class="tb-ico" id="sbToggle" title="Toggle sidebar (Ctrl+B)">◧</button>
+    <button class="tb-ico" id="menuBtn" title="Menu">≡</button>
+
+    <button class="tb-ico" id="navBack" title="Previous pane">‹</button>
+    <button class="tb-ico" id="navFwd" title="Next pane">›</button>
+    <button class="tb-item tb-pnl" id="mcpBtn" title="Configured MCP servers">MCP</button>
+    <button class="tb-item tb-pnl" id="skillsBtn" title="Skills">Skills</button>
+    <button class="tb-item tb-pnl" id="subsBtn" title="Subagent profiles">Subagents</button>
+  </div>
+  <button id="palette" title="Search sessions and commands"><span class="pl-ico">⌕</span><span class="pl-t">Search</span><kbd>Ctrl+K</kbd></button>
+  <div class="tb-right">
+    <span id="act" class="hidden" title="Agents working / awaiting input — click to jump"></span>
+    <div class="tb-vitals">
+      <span id="cpu" class="tb-dim"><span class="ct"></span><canvas id="cpuSpark" width="48" height="12"></canvas></span>
+      <span id="ram" class="tb-dim"><span class="rt"></span><span class="mbar"><span class="mfill"></span></span></span>
+      <span id="dbsz" class="tb-dim"></span>
+      <span id="mem" class="tb-dim" title="This process's working set — the thing Devin Desktop blew through"><span class="mt">—</span></span>
+    </div>
+    <button class="tb-ico" id="tbGear" title="Settings">⚙</button>
+    <select id="historySel" hidden>
+      <option value="0">All time</option>
+      <option value="m6">Last 6 msgs</option>
+      <option value="m12">Last 12 msgs</option>
+      <option value="m25">Last 25 msgs</option>
+      <option value="m50">Last 50 msgs</option>
+      <option value="6">6 hours</option>
+      <option value="12">12 hours</option>
+      <option value="24">24 hours</option>
+      <option value="48">2 days</option>
+      <option value="72">3 days</option>
+    </select>
+    <div class="win-btns">
+      <button id="wMin" title="Minimize"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+      <button id="wMax" title="Maximize"><svg viewBox="0 0 12 12"><rect class="im" x="2.5" y="2.5" width="7" height="7" rx="1"/><g class="ir"><rect x="4.5" y="1.5" width="6" height="6" rx="1"/><rect x="1.5" y="4.5" width="6" height="6" rx="1"/></g></svg></button>
+      <button id="wCls" class="cls" title="Close"><svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></button>
+    </div>
+  </div>
+</div>
+
+<div id="body">
+  <aside id="sidebar">
+    <div class="sb-sec">
+      <button class="sb-agents" id="agentsBtn" title="Agent presets">Agents <span class="caret">▾</span></button>
+      <span id="sbFiltName" class="sb-filt" style="display:none"></span>
+      <span class="sb-sec-btns">
+        <button id="sbFiltBtn" title="Filters"><svg viewBox="0 0 12 12" width="11" height="11" style="display:block"><path d="M1 2h10L7 7v4L5 9V7z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg></button>
+
+        <button id="sbFolderBtn" title="New folder">🗀</button>
+        <button id="sbAddBtn" title="New session">+</button>
+      </span>
+    </div>
+    <div id="sbList"></div>
+    <button class="sb-new" id="newSessionBtn"><span>+</span> <span>New session</span></button>
+    <div class="sb-brand" role="button" tabindex="0" title="Home"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="#12151d" stroke="#2c3a55"/><rect x="5" y="5" width="8" height="8" rx="1.8" fill="#242b3c"/><rect x="14" y="5" width="5" height="8" rx="1.6" fill="#5b8dd9"/><rect x="5" y="14" width="8" height="5" rx="1.6" fill="#242b3c"/><rect x="14" y="14" width="5" height="5" rx="1.6" fill="#39415a"/></svg><span class="sb-brand-t">NOtANide</span></div>
+  </aside>
+  <div id="panes"><div id="emptyHint" class="hidden">
+    <div class="eh-wrap">
+      <div class="eh-top">
+        <div class="eh-head">
+          <div class="eh-logo"><svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="#12151d" stroke="#2c3a55"/><rect x="5" y="5" width="8" height="8" rx="1.8" fill="#242b3c"/><rect x="14" y="5" width="5" height="8" rx="1.6" fill="#5b8dd9"/><rect x="5" y="14" width="8" height="5" rx="1.6" fill="#242b3c"/><rect x="14" y="14" width="5" height="5" rx="1.6" fill="#39415a"/></svg>NOtANide</div>
+          <div class="eh-tag">The Devin agent console — without the 4 GB renderer ceiling.</div>
+          <div class="eh-sub">Your sessions, auth, and agent are the real Devin install's.</div>
+        </div>
+        <div class="eh-cta">
+          <button class="eh-pri" id="ehNew">+ New session</button>
+        </div>
+      </div>
+      <div class="eh-sec"><span>Jump back in</span><button class="eh-browse" id="ehPick">Browse all →</button></div>
+      <div id="ehGrid" class="eh-grid"></div>
+      <div class="eh-tips">
+        <b>Enter</b> sends · <b>Ctrl+Enter</b> steers a running agent · <b>■</b> cancels ·
+        <b>amber dot</b> = open in the Devin IDE — click it anyway for a live read-only view
+      </div>
+    </div>
+  </div>
+  <div id="lroot"></div>
+</div>
+
+<div id="consoleDrawer" class="hidden">
+  <div class="cd-head"><span>ACP frames</span>
+    <select id="cdPane"></select>
+    <button id="cdClear">Clear</button>
+    <button id="cdClose">×</button></div>
+  <pre id="cdBody"></pre>
+</div>
+
+<div id="popup" class="hidden"></div>
+<div id="ctxmenu" class="hidden"></div>
+
+<script src="bridge.js?v=10"></script>
+<script src="md.js?v=9"></script>
+<script src="acp.js?v=10"></script>
+<script src="render.js?v=13"></script>
+<script src="session.js?v=22"></script>
+<script src="models.js?v=1"></script>
+<script src="filters.js?v=2"></script>
+<script src="composer.js?v=18"></script>
+<script src="layout.js?v=12"></script>
+<script src="sidebar.js?v=27"></script>
+<script src="menus.js?v=16"></script>
+<script src="hints.js?v=12"></script>
+<script src="dbtools.js?v=7"></script>
+<script src="shortcuts.js?v=2"></script>
+<script src="mcptools.js?v=22"></script>
+<script src="skilltools.js?v=7"></script>
+<script src="memtools.js?v=7"></script>
+<script src="app.js?v=52"></script>
+</body>
+</html>
