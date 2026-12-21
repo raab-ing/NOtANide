@@ -19,7 +19,7 @@ public sealed class AcpHost : IDisposable
 
     public AcpHost(string? apiKey) => _apiKey = apiKey ?? "";
 
-    public bool Spawn(string paneId, string[]? args = null)
+    public bool Spawn(string paneId, string[]? args = null, string? sshTarget = null, string? remoteBin = null)
     {
         // a registered-but-dead child must not short-circuit the spawn
         if (_procs.TryGetValue(paneId, out var stale))
@@ -28,11 +28,25 @@ public sealed class AcpHost : IDisposable
             _procs.TryRemove(paneId, out _);
             stale.Dispose();
         }
-        var exe = Paths.DevinExe;
+        var remote = !string.IsNullOrWhiteSpace(sshTarget);
+        var wsl = remote && sshTarget!.StartsWith("wsl:", StringComparison.OrdinalIgnoreCase);
+        var distro = wsl ? sshTarget![4..] : "";
+        var exe = wsl ? @"C:\Windows\System32\wsl.exe"
+            : remote ? @"C:\Windows\System32\OpenSSH\ssh.exe" : Paths.DevinExe;
         var logPath = Path.Combine(Paths.LogsDir, $"acp-{paneId}.log");
-        var argline = "acp" + (args is { Length: > 0 }
+        var acpArgs = "acp" + (args is { Length: > 0 }
             ? " " + string.Join(" ", args.Select(a => a.Contains(' ') ? $"\"{a}\"" : a))
             : "");
+        // remote agent = devin acp on the far host; NDJSON rides the ssh
+        // channel. -T (no pty) keeps the pipe clean binary; BatchMode fails
+        // fast instead of hanging on a password/2FA prompt (KeeAgent does auth).
+        // wsl:<distro> targets spawn inside a WSL distro instead — same pipe.
+        var bin = string.IsNullOrWhiteSpace(remoteBin) ? "devin" : remoteBin!;
+        var argline = wsl
+            ? $"-d {distro} -- {bin} {acpArgs}"
+            : remote
+            ? $"-T -o BatchMode=yes -o ConnectTimeout=10 {sshTarget} \"{bin} {acpArgs}\""
+            : acpArgs;
         var psi = new ProcessStartInfo(exe, argline)
         {
             UseShellExecute = false,

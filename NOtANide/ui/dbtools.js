@@ -16,6 +16,33 @@ const DbTools = (() => {
   window.showOverlay = r => {
     document.querySelectorAll(".dbtools").forEach(p => { if (p !== r) p.classList.add("hidden"); });
     r.classList.remove("hidden");
+    // one global Esc closer for every overlay on this surface — panels that
+    // skipped their own handler (remote manager, filters) still close.
+    if (!window._ovlEsc) {
+      window._ovlEsc = true;
+      document.addEventListener("keydown", e => {
+        if (e.key === "Escape") {
+          if (e.target?.closest?.("input,textarea,select")) return;
+          const vis = document.querySelector(".dbtools:not(.hidden)");
+          if (vis) { e.stopPropagation(); vis.classList.add("hidden"); }
+          return;
+        }
+        // focus trap — Tab cycles within the visible panel
+        if (e.key === "Tab") {
+          const vis = document.querySelector(".dbtools:not(.hidden) .dbt-panel");
+          if (!vis) return;
+          const f = [...vis.querySelectorAll("button,input,select,textarea,[tabindex],[href]")]
+            .filter(x => !x.disabled && x.offsetParent !== null);
+          if (!f.length) return;
+          const i = f.indexOf(document.activeElement);
+          let n;
+          if (e.shiftKey) n = i <= 0 ? f.length - 1 : i - 1;
+          else n = i < 0 || i === f.length - 1 ? 0 : i + 1;
+          e.preventDefault();
+          f[n].focus();
+        }
+      });
+    }
   };
 
   function open() {
@@ -34,7 +61,7 @@ const DbTools = (() => {
         <div class="dbt-head">
           <span class="dbt-title">Database — sessions.db</span>
           <span class="dbt-path" id="dbtPath"></span>
-          <button class="dbt-x" id="dbtX" title="Close">×</button>
+          <button class="dbt-x" id="dbtX" title="Close">${I('x')}</button>
         </div>
         <div class="dbt-stats" id="dbtStats"><div class="shimmer-block" style="width:60%;margin:4px 0"></div></div>
         <div class="dbt-sec">Largest sessions <span class="dbt-note">(protected sessions can't be pruned)</span></div>

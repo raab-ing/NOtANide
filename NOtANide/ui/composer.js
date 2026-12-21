@@ -3,6 +3,9 @@
 "use strict";
 
 class Composer {
+  static MODE_NAMES = { "accept-edits": "Code", smart: "Smart", ask: "Ask", plan: "Plan", bypass: "Bypass" };
+  static MODE_ICONS = { "accept-edits": I("keyboard"), smart: I("sparkle"), ask: I("ask"), plan: I("plan"), bypass: I("bypass") };
+
   constructor(sess, rootEl) {
     this.sess = sess;
     this.root = $(".composer", rootEl);
@@ -11,13 +14,12 @@ class Composer {
     this.attachs = $(".c-attachs", this.root);
     this.modeChip = $(".chip.mode", this.root);
     this.modelChip = $(".chip.model", this.root);
-    this.thinkChip = $(".chip.think", this.root);
     this.dirChip = $(".chip.dir", this.root);
     this.images = [];
     this.files = [];
 
     // send/stop glyph morph — both spans live once; refresh() only flips .stop
-    this.sendBtn.innerHTML = `<span class="g-up">⬆</span><span class="g-stop">■</span>`;
+    this.sendBtn.innerHTML = `<span class="g-up">${I('arrowU')}</span><span class="g-stop">${I('stop')}</span>`;
 
     // drag-drop anywhere on the pane: images go through the image pipeline;
     // other files embed as text resources (WebView2 File objects carry no
@@ -28,12 +30,13 @@ class Composer {
       if (!dt || ![...dt.types].includes("Files")) return;
       e.preventDefault(); dt.dropEffect = "copy";
       this.root.classList.add("drop");
+      wr.classList.add("drop");
     });
     wr.addEventListener("dragleave", e => {
-      if (!wr.contains(e.relatedTarget)) this.root.classList.remove("drop");
+      if (!wr.contains(e.relatedTarget)) { this.root.classList.remove("drop"); wr.classList.remove("drop"); }
     });
     wr.addEventListener("drop", e => {
-      e.preventDefault(); this.root.classList.remove("drop");
+      e.preventDefault(); this.root.classList.remove("drop"); wr.classList.remove("drop");
       this.onDrop(e.dataTransfer.files);
     });
 
@@ -54,9 +57,14 @@ class Composer {
     $(".cb.slash", this.root).onclick = () => this.slashMenu("");
     this.modeChip.onclick = e => this.modeMenu(e);
     this.modelChip.onclick = e => this.modelMenu(e);
-    this.thinkChip.onclick = e => this.thinkMenu(e);
+    this.statEl = $(".c-stat", this.root);
+    this.statEl.onclick = e => this.ctxMenu(e);
     this.dirChip.style.cursor = "pointer";
-    this.dirChip.onclick = () => { if (this.sess.cwd) Bridge.send({ kind: "openPath", path: this.sess.cwd }); };
+    this.dirChip.onclick = () => {
+      if (!this.sess.cwd) return;
+      if (this.sess.host) toast(`Remote dir on ${this.sess.host.label || this.sess.host.target} — not a local path`);
+      else Bridge.send({ kind: "openPath", path: this.sess.cwd });
+    };
     this.refresh();
   }
 
@@ -138,7 +146,12 @@ class Composer {
     this.input.value = ""; this.autosize();
     this.sess.sysLine("$ " + cmd);
     try {
-      const r = await Bridge.request("shell.exec", { cmd, cwd: this.sess.cwd || "", timeoutMs: 60000 }, 90000);
+      // remote session → run over SSH on the host, not locally
+      const host = this.sess.host;
+      const r = await Bridge.request(
+        host ? "remote.exec" : "shell.exec",
+        host ? { target: host.target, cmd, cwd: this.sess.cwd || "", timeoutMs: 60000 }
+             : { cmd, cwd: this.sess.cwd || "", timeoutMs: 60000 }, 90000);
       const res = r.result || {};
       const out = ((res.stdout || "") + (res.stderr ? "\n" + res.stderr : "")).trim()
         || (res.timedOut ? "(timed out)" : `(exit ${res.code})`);
@@ -162,9 +175,9 @@ class Composer {
       be.innerHTML = `<div class="be-back"></div>
         <div class="be-panel">
           <div class="be-head"><b>Compose</b><span class="dim">Enter inserts a newline here — Insert drops it into the composer</span>
-          <button class="dbt-x" id="beX">×</button></div>
+          <button class="dbt-x" id="beX">${I('x')}</button></div>
           <textarea id="beTa" spellcheck="true"></textarea>
-          <div class="be-foot"><button class="dbt-prune be-ins" id="beIns" style="background:var(--accent);border-color:var(--accent);color:#fff">Insert into composer</button></div>
+          <div class="be-foot"><button class="btn-pri be-ins" id="beIns">Insert into composer</button></div>
         </div>`;
       document.body.appendChild(be);
       $(".be-back", be).onclick = () => be.classList.add("hidden");
@@ -193,14 +206,34 @@ class Composer {
     const dirPart = q.includes("/") ? q.slice(0, q.lastIndexOf("/")) : "";
     const base = (this.sess.cwd || "") + (dirPart ? "/" + dirPart : "");
     let entries = [];
-    try { entries = (await Bridge.request("fs.list", { dir: base }, 8000)).entries || []; }
-    catch { return; }
+    if (this.sess.host) {
+      // remote autocomplete — list the REMOTE cwd over SSH (remote.flist).
+      // A remote path fed to local fs.list either fails or lies.
+      const isWin = /^[A-Za-z]:[\\/]|\\\\/.test(base);
+      const r = await Bridge.request("remote.flist",
+        { target: this.sess.host.target, dir: base, shell: isWin ? "cmd" : "" }, 12000)
+        .catch(() => null);
+      if (!r || r.code !== 0) { Popup.hide(); return; }
+      const lines = (r.stdout || "").split(/\r?\n/).map(s => s.trim()).filter(s => s && s !== "." && s !== "..");
+      if (isWin) {
+        const sep = lines.indexOf("__FILES");
+        const dirs = sep < 0 ? [] : lines.slice(0, sep), files = lines.slice(sep + 1);
+        entries = [...dirs.map(n => ({ name: n, dir: true, size: 0 })),
+                   ...files.map(n => ({ name: n, dir: false, size: 0 }))];
+      } else {
+        entries = lines.map(n => ({ name: n.replace(/\/$/, ""), dir: n.endsWith("/"), size: 0 }));
+      }
+    } else {
+      try { entries = (await Bridge.request("fs.list", { dir: base }, 8000)).entries || []; }
+      catch { return; }
+    }
     const prefix = q.slice(dirPart ? dirPart.length + 1 : 0).toLowerCase();
     const items = entries
       .filter(en => !prefix || en.name.toLowerCase().startsWith(prefix))
       .slice(0, 60)
       .map(en => ({
-        label: (en.dir ? "📁 " : "📄 ") + en.name + (en.dir ? "/" : ""),
+        icon: I(en.dir ? "folder" : "file"),
+        label: en.name + (en.dir ? "/" : ""),
         desc: en.dir ? "" : (en.size > 1048576 ? (en.size / 1048576).toFixed(1) + " MB" : (en.size / 1024).toFixed(0) + " KB"),
         onClick: () => {
           const ins = "@" + (dirPart ? dirPart + "/" : "") + en.name + (en.dir ? "/" : " ");
@@ -277,10 +310,27 @@ class Composer {
     Popup.show(anchor, [
       { label: "Attach image…", desc: "sent inline as an image", onClick: () => this.attach() },
       { label: "Attach file…", desc: "any file — sent as a file reference", onClick: () => this.attachFile() },
+      { label: "Paste image from clipboard", desc: "same as Ctrl+V", onClick: () => this.pasteImage() },
       { label: "Mention file…", desc: "@ path autocomplete into the prompt", onClick: () => {
         this.input.value += "@"; this.input.focus(); this.maybeAt();
       } },
     ]);
+  }
+
+  async pasteImage() {
+    try {
+      const items = await navigator.clipboard.read();
+      let n = 0;
+      for (const it of items) {
+        const t = it.types.find(t => t.startsWith("image/"));
+        if (!t) continue;
+        const f = await it.getType(t);
+        const data = await fileToB64(f);
+        this.images.push({ data, mime: t, url: `data:${t};base64,${data}`, name: "paste.png" });
+        n++;
+      }
+      if (n) this.paintAttachs(); else toast("No image on the clipboard", true);
+    } catch { toast("Clipboard read blocked — use Ctrl+V in the input", true); }
   }
 
   async attach() {
@@ -326,29 +376,28 @@ class Composer {
     if (n) e.preventDefault();
   }
 
-  // `/` at the start of the input — built-in slash commands + skills.
+  // `/` at the start of the input — the menu mirrors the agent's own
+  // `available_commands` advertisement (sess.commands: name, description,
+  // input.hint, _meta category). CMDS is only the pre-attach fallback.
   // Items insert the command text so args can follow; Enter picks the
   // first match while the popup is open.
   static CMDS = [
-    ["ask", "answer a question without making changes (Plan-ish Q&A)"],
-    ["plan", "switch to Plan mode for this turn"],
-    ["compact", "compact the conversation to free context"],
+    ["plan", "switch to Plan mode, or plan with a prompt  [prompt]"],
+    ["ask", "switch to Ask mode (read-only)  [question]"],
+    ["compact", "force conversation compaction"],
     ["context", "show context-window usage"],
-    ["fast", "toggle fast mode"],
-    ["btw", "ask a side question while it works"],
+    ["goal", "set a goal the agent works on until done  [<objective>]"],
+    ["recap", "recap the session so far"],
     ["session-stats", "token / session usage stats"],
-    ["workspace", "show workspace info"],
-    ["add-dir", "add a directory to the session  <path>"],
-    ["remove-dir", "remove a directory  <path>"],
-    ["mcp", "MCP server status"],
-    ["bug", "report a bug  <description>"],
-    ["model", "pick a model  <name>"],
-    ["mode", "permission mode  <name>"],
-    ["status", "account / login status"],
+    ["mcp", "list configured MCP servers"],
+    ["status", "check authentication status"],
     ["help", "command help"],
   ];
 
   async skillItems() {
+    // remote sessions resolve /skills on the host's own dirs — listing our
+    // local skills here would suggest commands that don't exist there
+    if (this.sess.host) return [];
     const cwd = this.sess.cwd || "";
     const c = this._skillCache;
     if (c && c.cwd === cwd && Date.now() - c.at < 30000) return c.items;
@@ -384,23 +433,52 @@ class Composer {
     const pick = t => {
       this.input.value = "/" + t + " ";
       this._slash = null;
+      App.lastSlash = t; App.saveSoon();
       this.autosize(); this.input.focus();
     };
     const items = [];
-    const cmds = Composer.CMDS.filter(([n]) => !ql || n.startsWith(ql));
-    if (cmds.length) {
-      items.push({ header: "commands" });
-      for (const [n, d] of cmds) items.push({ label: "/" + n, desc: d, onClick: () => pick(n) });
+    const wire = this.sess.commands || [];
+    // the wire's categories arrive interleaved (System appears twice) —
+    // bucket by first-seen order so each header renders once. skills the
+    // agent advertises are the host's own, which also fixes the old
+    // remote-sessions-saw-local-skills problem skillItems() worked around.
+    const src = wire.length
+      ? wire.map(c => ({
+          n: c.name, d: c.description || "",
+          hint: c.input?.hint || "",
+          cat: c._meta?.["cognition.ai/category"] || "commands",
+        }))
+      : Composer.CMDS.map(([n, d]) => ({ n, d, hint: "", cat: "commands" }));
+    // client-side commands the agent never sees
+    src.push({ n: "steps", d: "rewind or fork at an earlier step (client)", hint: "", cat: "Client" });
+    const hits = src.filter(c => !ql || c.n.toLowerCase().startsWith(ql));
+    // last-used command pins to the top of the unfiltered list
+    if (!ql && App.lastSlash) {
+      const i = hits.findIndex(c => c.n === App.lastSlash);
+      if (i > 0) hits.unshift(...hits.splice(i, 1));
     }
-    this.skillItems().then(sk => {
+    const byCat = new Map();
+    for (const c of hits) {
+      if (!byCat.has(c.cat)) byCat.set(c.cat, []);
+      byCat.get(c.cat).push(c);
+    }
+    for (const [cat, list] of byCat) {
+      items.push({ header: cat });
+      for (const c of list) items.push({
+        label: "/" + c.n,
+        desc: (c.n === App.lastSlash ? "recent · " : "") + c.d + (c.hint ? "  " + c.hint : ""),
+        onClick: () => pick(c.n),
+      });
+    }
+    if (!wire.length) this.skillItems().then(sk => {
       if (!this._slash) return;   // menu already closed
-      const hits = sk.filter(s => !ql || s.name.startsWith(ql));
-      if (!hits.length) return;
+      const hits2 = sk.filter(s => !ql || s.name.startsWith(ql));
+      if (!hits2.length) return;
       const pop = $("#popup");
       if (!pop || pop.classList.contains("hidden")) return;
       if (items.every(i => !i.skill)) {
         pop.appendChild(el("div", "ph", "skills"));
-        for (const s of hits) {
+        for (const s of hits2) {
           const b = el("button", "mi");
           b.innerHTML = `<span>/${s.name}</span><span class="d">${esc(s.desc)}</span>`;
           b.onclick = () => { Popup.hide(); pick(s.name); };
@@ -427,16 +505,17 @@ class Composer {
     for (const im of this.images) {
       const w = el("div", "ra");
       const img = el("img"); img.src = im.url; img.title = im.name;
-      const x = el("button", "", "×");
+      const x = el("button", ""); x.innerHTML = I("x");
       x.onclick = () => { this.images = this.images.filter(i => i !== im); this.paintAttachs(); };
       w.appendChild(img); w.appendChild(x);
       this.attachs.appendChild(w);
     }
     for (const f of this.files) {
       const w = el("div", "ra file");
-      const nm = el("span", "rf-name", "📄 " + f.name);
+      const nm = el("span", "rf-name");
+      nm.innerHTML = I("file") + " " + esc(f.name);
       nm.title = f.path;
-      const x = el("button", "", "×");
+      const x = el("button", ""); x.innerHTML = I("x");
       x.onclick = () => { this.files = this.files.filter(i => i !== f); this.paintAttachs(); };
       w.appendChild(nm); w.appendChild(x);
       this.attachs.appendChild(w);
@@ -464,6 +543,10 @@ class Composer {
     const running = s.running;
     this.sendBtn.className = "c-send" + (running ? " stop" : " go");
     this.sendBtn.title = running ? "Stop (Esc)" : "Send (Enter) · queue (Ctrl+Enter)";
+    // +N badge while messages are queued for this pane
+    this.sendBtn.querySelector(".c-q")?.remove();
+    const qn = s.queued?.length || 0;
+    if (qn) this.sendBtn.insertAdjacentHTML("beforeend", `<span class="c-q">${qn}</span>`);
     this.input.disabled = !!(s.lockedElsewhere || !s.attached && s.sessionId && !s.running);
     const lead = Composer.LEADS[this._leadN % Composer.LEADS.length];
     this.input.placeholder = s.lockedElsewhere
@@ -471,20 +554,21 @@ class Composer {
       : running
         ? "Guide Devin while it works · Ctrl ↵ queues · Esc stops"
         : `${lead}  (Enter sends · Shift+Enter newline · Ctrl+Enter queues · ↑ history)`;
-    this.dirChip.textContent = baseName(s.cwd) || "—";
+    this.dirChip.innerHTML = (s.host ? I("server") + " " : "") + esc(baseName(s.cwd) || "—");
+    this.dirChip.title = s.host
+      ? `Remote dir on ${s.host.label || s.host.target} — not a local path`
+      : (s.cwd || "");
 
     // mode chip: name + style hint
-    const modeNames = { "accept-edits": "Code", smart: "Smart", ask: "Ask", plan: "Plan", bypass: "Bypass Permissions" };
-    const modeIcons = { "accept-edits": "⌨", smart: "✦", ask: "?", plan: "☰", bypass: "⊘" };
     const mode = s.mode || s.optionValue("mode") || "";
-    this.modeChip.innerHTML = `<span>${modeIcons[mode] || "⌨"}</span><span class="lbl">${esc(modeNames[mode] || mode || "Mode")}</span>`;
+    this.modeChip.innerHTML = `<span>${Composer.MODE_ICONS[mode] || I("keyboard")}</span><span class="lbl">${esc(Composer.MODE_NAMES[mode] || mode || "Mode")}</span>`;
     this.modeChip.classList.toggle("on", mode === "bypass" || mode === "plan");
 
     const modelOpt = (s.configOptions || []).find(o => o.id === "model");
     const cur = modelOpt?.options?.find(o => o.value === modelOpt.currentValue);
     this.modelChip.querySelector(".lbl").textContent = cur?.name || modelOpt?.currentValue || "Model";
     const tl = (s.configOptions || []).find(o => o.id === "thought_level");
-    if (tl) this.thinkChip.querySelector(".lbl").textContent = "🧠 " + (tl.currentValue || "");
+    if (tl) this.modelChip.title = `Model — ${tl.name}: ${tl.currentValue}`;
   }
 
   optionValue() { return ""; }
@@ -497,36 +581,98 @@ class Composer {
       : (s.configOptions.find(o => o.id === "mode")?.options || [])
           .map(o => ({ id: o.value, name: o.name }));
     Popup.show(e.currentTarget, modes.map(m => ({
-      label: m.name, desc: "", checked: m.id === s.mode || m.id === s.optionValue("mode"),
+      label: m.name, icon: Composer.MODE_ICONS[m.id], desc: "",
+      checked: m.id === s.mode || m.id === s.optionValue("mode"),
       onClick: () => s.setMode(m.id),
     })));
   }
 
-  modelMenu(e) {
+  // The status widget is clickable: context usage + compact action.
+  ctxMenu(e) {
+    const s = this.sess;
+    const items = [{ header: "Context" }];
+    items.push(s.usageUsed != null && s.usageSize
+      ? { label: `${fmtNum(s.usageUsed)} / ${fmtNum(s.usageSize)} tokens used`, desc: `${s.usagePct}%` }
+      : { label: "usage unknown — no data yet", desc: "" });
+    items.push({ sep: true },
+      { label: "Compact conversation", desc: "runs /compact — frees context",
+        onClick: () => s.send("/compact") },
+      { label: "Show usage in transcript", desc: "/context",
+        onClick: () => s.send("/context") });
+    Popup.show(e.currentTarget, items);
+  }
+
+  // Model picker also owns thinking/speed — one dropdown, less chrome.
+  static OPT_ICONS = { thought_level: I("brain"), speed: I("bolt") };
+  static LEVEL_ICONS = v =>
+    /max|ultra/i.test(v) ? I("lvl3") : /high/i.test(v) ? I("lvl2") : /med|low|min|std/i.test(v) ? I("lvl1") :
+    /fast|turbo/i.test(v) ? I("bolt") : I("clock");
+  static MODEL_ICONS = [
+    [/claude/i, "asterisk", "#d97757"],   // Anthropic starburst
+    [/gpt/i, "hex", "#74aa9c"],           // OpenAI hex
+    [/gemini/i, "sparkle", "#4796e3"],    // Google sparkle
+    [/kimi/i, "moon", "#7b83ff"],         // Moonshot crescent
+    [/glm/i, "diamond", "#8a7cf6"],       // Zhipu diamond
+    [/swe/i, "bolt", "#5b8dd9"],          // Cognition accent
+    [/grok|x-?ai/i, "x", "#aaaaaa"],
+    [/adaptive|auto/i, "refresh", "#9b9ba1"],
+  ];
+  static modelIco(name) {
+    for (const [re, g, c] of Composer.MODEL_ICONS) if (re.test(name)) return [I(g), c];
+    return [I("dot"), "#5e5e66"];
+  }
+
+  async modelMenu(e) {
+    const anchor = e.currentTarget;   // currentTarget dies after dispatch — grab it pre-await
     const s = this.sess;
     const opt = (s.configOptions || []).find(o => o.id === "model");
     if (!opt) return;
-    Popup.showSearch(e.currentTarget, "Model", opt.options.map(o => ({
-      label: o.name || o.value, value: o.value,
-      checked: o.value === opt.currentValue,
-      onClick: () => s.setOption("model", o.value),
-    })));
-  }
-
-  thinkMenu(e) {
-    const s = this.sess;
     const items = [];
     for (const id of ["thought_level", "speed"]) {
-      const opt = (s.configOptions || []).find(o => o.id === id);
-      if (!opt) continue;
-      items.push({ header: opt.name });
-      for (const o of opt.options || [])
+      const o = (s.configOptions || []).find(x => x.id === id);
+      if (!o) continue;
+      items.push({ header: o.name, icon: Composer.OPT_ICONS[id] });
+      for (const v of o.options || [])
         items.push({
-          label: `${opt.name}: ${o.name || o.value}`, checked: o.value === opt.currentValue,
-          onClick: () => s.setOption(id, o.value),
+          label: `${o.name}: ${v.name || v.value}`,
+          icon: Composer.LEVEL_ICONS(v.name || v.value),
+          checked: v.value === o.currentValue,
+          onClick: () => s.setOption(id, v.value),
         });
     }
-    if (items.length) Popup.show(e.currentTarget, items);
+    if (items.length) items.push({ sep: true });
+    const opts = [...(opt.options || [])];
+    // agent's own recency order — better than our local last-pick memory
+    let recents = [];
+    if (s.sessionId && s.conn?.alive)
+      recents = (await s.conn.call("_cognition.ai/reads/recentModelUids",
+        { sessionId: s.sessionId, limit: 4 }, 8000).catch(() => null))?.uids || [];
+    const seen = new Set();
+    if (recents.length) {
+      items.push({ header: "recent" });
+      for (const uid of recents) {
+        const o = opts.find(x => x.value === uid);
+        if (!o || seen.has(o.value)) continue;
+        seen.add(o.value);
+        const [g, c] = Composer.modelIco(o.name || o.value);
+        items.push({
+          label: o.name || o.value, value: o.value, icon: g, ic: c,
+          checked: o.value === opt.currentValue,
+          onClick: () => { App.lastModel = o.value; App.saveSoon(); s.setOption("model", o.value); },
+        });
+      }
+      if (seen.size) items.push({ sep: true });
+    }
+    for (const o of opts) {
+      if (seen.has(o.value)) continue;
+      const [g, c] = Composer.modelIco(o.name || o.value);
+      items.push({
+        label: o.name || o.value, value: o.value, icon: g, ic: c,
+        checked: o.value === opt.currentValue,
+        onClick: () => { App.lastModel = o.value; App.saveSoon(); s.setOption("model", o.value); },
+      });
+    }
+    Popup.showSearch(anchor, "Model", items);
   }
 }
 

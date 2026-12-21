@@ -60,10 +60,21 @@ function jlog(msg) { try { Bridge.send({ kind: "jlog", msg: String(msg) }); } ca
 function toast(msg, isErr = false) {
   let host = $("#toasts");
   if (!host) { host = el("div"); host.id = "toasts"; document.body.appendChild(host); }
+  // dedupe: same message while its toast is alive → bump a ×N badge
+  const last = host.lastElementChild;
+  if (last && last._msg === msg) {
+    last._n = (last._n || 1) + 1;
+    last.querySelector(".t-n").textContent = "×" + last._n;
+    clearTimeout(last._t); last._t = setTimeout(() => last.remove(), 5600);
+    return;
+  }
   const t = el("div", "toast" + (isErr ? " err" : ""));
-  t.innerHTML = `<span class="t-ic">${isErr ? "✕" : "✓"}</span><span>${esc(msg)}</span>`;
+  t._msg = msg;
+  t.innerHTML = `<span class="t-ic">${isErr ? I("x") : I("check")}</span><span>${esc(msg)}</span><span class="t-n"></span>`;
   host.appendChild(t);
-  setTimeout(() => t.remove(), 5600);
+  t._t = setTimeout(() => t.remove(), 5600);
+  // cap at 3 visible — drop the oldest
+  while (host.children.length > 3) { clearTimeout(host.firstChild._t); host.firstChild.remove(); }
 }
 
 function ago(tsSec) {

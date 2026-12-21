@@ -89,8 +89,8 @@ const Pricing = (() => {
       <div class="dbt-panel" role="dialog" aria-label="Agent pricing" style="width:min(720px,95vw)">
         <div class="dbt-head"><span class="dbt-title">Agent pricing</span>
           <span class="dbt-path">$/1M tokens — Devin list prices where published; "est" rows are editable guesses</span>
-          <button class="dbt-refresh" id="prcReset" title="Reset every model to defaults">↺ all</button>
-          <button class="dbt-x">×</button></div>
+          <button class="dbt-refresh" id="prcReset" title="Reset every model to defaults">${I('restart')} all</button>
+          <button class="dbt-x">${I('x')}</button></div>
         <div class="dbt-sec">Fallback <span class="dbt-note">sessions with real billed ACU still price via ACU</span></div>
         <div class="prc-acu"><label>$/ACU <input id="prcAcu" class="dbt-in prc-num" type="number" step="0.05" min="0"></label>
           <span class="dbt-note">pay-go $2.25 · Teams $2.00</span></div>

@@ -41,7 +41,7 @@ const Shortcuts = (() => {
       let html = `<div class="dbt-back"></div><div class="dbt-panel" style="width:min(520px,92vw)">
         <div class="dbt-head"><span class="dbt-title">Keyboard shortcuts</span>
         <span class="dbt-path">Devin-parity composer keys + app keys</span>
-        <button class="dbt-x" id="scX">×</button></div>`;
+        <button class="dbt-x" id="scX">${I('x')}</button></div>`;
       for (const [g, rows] of GROUPS) {
         html += `<div class="dbt-sec">${g}</div><div class="dbt-twrap"><table class="dbt-t">`;
         for (const [k, d] of rows)

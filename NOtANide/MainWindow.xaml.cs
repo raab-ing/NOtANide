@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows;
@@ -119,9 +120,13 @@ public partial class MainWindow : Window
         core.Settings.AreDefaultContextMenusEnabled = false;
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.AreDevToolsEnabled = true;
-        // the HTML topbar declares -webkit-app-region: drag — this makes the
-        // runtime forward those areas as real caption hits (drag/dblclick-max)
-        core.Settings.IsNonClientRegionSupportEnabled = true;
+        // MUST stay false: the webview child covers the whole window and on
+        // runtime ≥155 it answers WM_NCHITTEST itself in BOTH modes — on=app-
+        // region results (and its HTCAPTION doesn't even complete a move),
+        // off=flat HTCLIENT. Either way WindowChrome's ResizeBorderThickness
+        // never sees a hit → edge-resize dead. Everything non-client runs
+        // through JS bridges instead: win.drag (caption) + win.resize (edges).
+        core.Settings.IsNonClientRegionSupportEnabled = false;
         core.SetVirtualHostNameToFolderMapping("app.devinsucks", Paths.UiDir,
             CoreWebView2HostResourceAccessKind.Allow);
         core.NewWindowRequested += (_, e) =>
@@ -181,7 +186,13 @@ public partial class MainWindow : Window
                     var spawnArgs = new List<string>();
                     if (root.TryGetProperty("args", out var arr) && arr.ValueKind == JsonValueKind.Array)
                         foreach (var it in arr.EnumerateArray()) spawnArgs.Add(it.GetString() ?? "");
-                    _acp.Spawn(pane, spawnArgs.ToArray());
+                    string? spawnTarget = null, spawnBin = null;
+                    if (root.TryGetProperty("host", out var hst) && hst.ValueKind == JsonValueKind.Object)
+                    {
+                        spawnTarget = hst.TryGetProperty("target", out var st) ? st.GetString() : null;
+                        spawnBin = hst.TryGetProperty("bin", out var sb) ? sb.GetString() : null;
+                    }
+                    _acp.Spawn(pane, spawnArgs.ToArray(), spawnTarget, spawnBin);
                     break;
                 case "acp.send":
                     if (root.TryGetProperty("line", out var line))
@@ -224,6 +235,11 @@ public partial class MainWindow : Window
                     if (root.TryGetProperty("sid", out var psid))
                         Post(new { kind = "db.prompts", reqId,
                             prompts = SessionsDb.Prompts(psid.GetString() ?? "") });
+                    break;
+                case "db.promptsAll":
+                    var palim = root.TryGetProperty("limit", out var plm) ? plm.GetInt32() : 1000;
+                    Post(new { kind = "db.promptsAll", reqId,
+                        prompts = SessionsDb.AllPrompts(Math.Clamp(palim, 1, 4000)) });
                     break;
                 case "db.setHidden":
                     if (root.TryGetProperty("sid", out var hsid))
@@ -317,6 +333,19 @@ public partial class MainWindow : Window
                             paths = ok ? dlg.FileNames : Array.Empty<string>() });
                     }
                     break;
+                case "fs.save":
+                    {
+                        var dlg = new Microsoft.Win32.SaveFileDialog
+                        {
+                            Title = root.TryGetProperty("title", out var st2) ? st2.GetString() ?? "Save" : "Save",
+                            FileName = root.TryGetProperty("name", out var sn) ? sn.GetString() ?? "" : "",
+                            Filter = root.TryGetProperty("filter", out var sf) ? sf.GetString() ?? "All files|*.*" : "All files|*.*",
+                        };
+                        var ok = dlg.ShowDialog(this) == true;
+                        Post(new { kind = "fs.save", reqId,
+                            path = ok ? dlg.FileName : null });
+                    }
+                    break;
                 case "mcp.write":
                     {
                         var fp = root.TryGetProperty("path", out var mw) ? mw.GetString() ?? "" : "";
@@ -335,6 +364,128 @@ public partial class MainWindow : Window
                         {
                             var res = await FsBridge.Exec(sc, sd, Math.Clamp(st, 1000, 120000));
                             Post(new { kind = "shell.exec", reqId, result = res });
+                        });
+                    }
+                    break;
+                case "remote.probe":
+                    {
+                        var pt = root.TryGetProperty("target", out var pt2) ? pt2.GetString() ?? "" : "";
+                        var pb = root.TryGetProperty("bin", out var pb2) ? pb2.GetString() ?? "devin" : "devin";
+                        Task.Run(async () =>
+                        {
+                            // echo proves ssh+auth; `command -v` reports whether the
+                            // devin binary is present so the UI can say "install me"
+                            // `&` separates in cmd AND backgrounds in sh — both emit
+                            // __ok. `devin version || echo __nodevin` marks presence
+                            // portably (works on Windows and Unix remotes alike).
+                            var res = await FsBridge.RemoteExec(pt,
+                                $"echo __ok & \"{pb}\" version || echo __nodevin & (uname -sm 2>/dev/null || ver)");
+                            var ok = res.Stdout.Contains("__ok");
+                            var hasDevin = ok && !res.Stdout.Contains("__nodevin");
+                            // surface the agent's version + OS so the UI can show
+                            // "connected · devin 3.0.215 · linux x64" instead of
+                            // a bare latency. Lines carry our __ markers; strip them.
+                            var ver = ""; var os = "";
+                            var clean = res.Stdout.Split('\n')
+                                .Select(l => l.Trim())
+                                .Where(l => l.Length > 0 && !l.Contains("__"))
+                                .ToList();
+                            if (hasDevin && clean.Count > 0) ver = clean[0];
+                            var ol = clean.FirstOrDefault(l =>
+                                l.Contains("Linux") || l.Contains("Darwin") ||
+                                l.Contains("Windows") || l.Contains("Version"));
+                            if (ol != null && ol != ver) os = ol;
+                            Post(new { kind = "remote.probe", reqId, up = ok, hasDevin,
+                                ms = res.Ms, ver, os,
+                                err = ok ? "" : (res.Stderr.Trim().Split('\n').LastOrDefault() ?? "unreachable") });
+                        });
+                    }
+                    break;
+                case "remote.list":
+                    {
+                        var lt = root.TryGetProperty("target", out var lt2) ? lt2.GetString() ?? "" : "";
+                        var lb = root.TryGetProperty("bin", out var lb2) ? lb2.GetString() ?? "devin" : "devin";
+                        var ld = root.TryGetProperty("dir", out var ld2) ? ld2.GetString() ?? "" : "";
+                        Task.Run(async () =>
+                        {
+                            var cd = string.IsNullOrEmpty(ld) ? "" : $"cd \"{ld}\" && ";
+                            var res = await FsBridge.RemoteExec(lt, $"{cd}\"{lb}\" list --format json", 20000);
+                            Post(new { kind = "remote.list", reqId, code = res.Code,
+                                stdout = res.Stdout, err = res.Stderr.Trim() });
+                        });
+                    }
+                    break;
+                case "remote.exec":
+                    {
+                        // Generic command on a remote agent host (!-bash on a
+                        // remote session, remote fs listing). Runs through the
+                        // host's ssh target with the session cwd pre-cd'd;
+                        // `cd "<d>" && <cmd>` parses in cmd.exe and sh alike.
+                        var xt = root.TryGetProperty("target", out var xt2) ? xt2.GetString() ?? "" : "";
+                        var xc = root.TryGetProperty("cmd", out var xc2) ? xc2.GetString() ?? "" : "";
+                        var xd = root.TryGetProperty("cwd", out var xd2) ? xd2.GetString() ?? "" : "";
+                        var xm = root.TryGetProperty("timeoutMs", out var xtm) ? xtm.GetInt32() : 30000;
+                        Task.Run(async () =>
+                        {
+                            var cd = string.IsNullOrEmpty(xd) ? "" : $"cd \"{xd}\" && ";
+                            var res = await FsBridge.RemoteExec(xt, cd + xc, Math.Clamp(xm, 1000, 120000));
+                            Post(new { kind = "remote.exec", reqId, result = res });
+                        });
+                    }
+                    break;
+                case "remote.flist":
+                    {
+                        // Directory listing on a remote host for @-autocomplete.
+                        // Portable ls -Ap works on sh; cmd.exe lacks it, so fall
+                        // back to `dir /b /a` when the host looks Windows-ish
+                        // (caller passes shell="cmd" for those hosts).
+                        var ft = root.TryGetProperty("target", out var ft2) ? ft2.GetString() ?? "" : "";
+                        var fd = root.TryGetProperty("dir", out var fd2) ? fd2.GetString() ?? "" : "";
+                        var fsh = root.TryGetProperty("shell", out var fsh2) ? fsh2.GetString() ?? "" : "";
+                        Task.Run(async () =>
+                        {
+                            // cmd: dirs-then-__FILES-then-files so the caller can
+                            // mark types; sh: ls -Ap marks dirs with a / suffix.
+                            var listCmd = fsh == "cmd"
+                                ? $"dir /b /ad \"{fd}\" & echo __FILES & dir /b /a-d \"{fd}\""
+                                : $"ls -Ap \"{fd}\"";
+                            var res = await FsBridge.RemoteExec(ft, listCmd, 15000);
+                            Post(new { kind = "remote.flist", reqId, code = res.Code,
+                                stdout = res.Stdout, err = res.Stderr.Trim() });
+                        });
+                    }
+                    break;
+                case "wsl.list":
+                    {
+                        // `wsl -l -q` emits UTF-16 distro names — decode locally
+                        // and hand the UI clean strings for click-to-add.
+                        Task.Run(() =>
+                        {
+                            var distros = new List<string>();
+                            try
+                            {
+                                using var p = new System.Diagnostics.Process();
+                                p.StartInfo = new System.Diagnostics.ProcessStartInfo(
+                                    @"C:\Windows\System32\wsl.exe", "-l -q")
+                                {
+                                    RedirectStandardOutput = true,
+                                    RedirectStandardError = true,
+                                    UseShellExecute = false,
+                                    CreateNoWindow = true,
+                                    StandardOutputEncoding = Encoding.Unicode,
+                                };
+                                p.Start();
+                                var so = p.StandardOutput.ReadToEnd();
+                                p.WaitForExit(8000);
+                                foreach (var ln in so.Split('\n'))
+                                {
+                                    var d = ln.Trim().TrimEnd('\0');
+                                    if (d.StartsWith("(default)")) d = d[9..].Trim();
+                                    if (d.Length > 0) distros.Add(d);
+                                }
+                            }
+                            catch { }
+                            Post(new { kind = "wsl.list", reqId, distros });
                         });
                     }
                     break;
@@ -369,7 +520,7 @@ public partial class MainWindow : Window
                             {
                                 name = e.Name, title = e.Title, desc = e.Desc,
                                 ver = e.Ver, isHttp = e.IsHttp,
-                                entry = e.Entry, cat = e.Cat,
+                                entry = e.Entry, cat = e.Cat, meta = e.Meta,
                             }),
                         });
                     });
@@ -388,7 +539,8 @@ public partial class MainWindow : Window
                                         x.TryGetProperty("ver", out var v) ? v.GetString() ?? "" : "",
                                         x.TryGetProperty("isHttp", out var h) && h.GetBoolean(),
                                         x.TryGetProperty("entry", out var en) ? en.GetRawText() : "{}",
-                                        x.TryGetProperty("cat", out var c) ? c.GetString() ?? "" : ""));
+                                        x.TryGetProperty("cat", out var c) ? c.GetString() ?? "" : "",
+                                        x.TryGetProperty("meta", out var mt) ? mt.GetString() ?? "" : ""));
                         }
                         catch (Exception ex) { Post(new { kind = "mcpreg.set", reqId, err = ex.Message }); break; }
                         Task.Run(() =>
@@ -469,6 +621,20 @@ public partial class MainWindow : Window
                     try { clip = Clipboard.ContainsText() ? Clipboard.GetText() : ""; } catch { }
                     Post(new { kind = "clipboard.read", text = clip, reqId });
                     break;
+                case "clipboard.write":
+                    string cw = root.TryGetProperty("text", out var cwt) ? (cwt.GetString() ?? "") : "";
+                    string? cwErr = null;
+                    try { Clipboard.SetText(cw); } catch (Exception ex) { cwErr = ex.Message; }
+                    Post(new { kind = "clipboard.write", err = cwErr, reqId });
+                    break;
+                case "browser.open":
+                    if (root.TryGetProperty("url", out var bu) && _env != null)
+                    {
+                        var burl = bu.GetString() ?? "";
+                        if (burl.StartsWith("http://") || burl.StartsWith("https://"))
+                            Dispatcher.Invoke(() => BrowserWindow.ShowOrNavigate(_env, burl));
+                    }
+                    break;
                 case "win.min":
                     Dispatcher.Invoke(() => SystemCommands.MinimizeWindow(this));
                     break;
@@ -491,6 +657,38 @@ public partial class MainWindow : Window
                         ReleaseCapture();
                         SendMessage(new System.Windows.Interop.WindowInteropHelper(this).Handle,
                             WM_NCLBUTTONDOWN, (IntPtr)HTCAPTION, IntPtr.Zero);
+                    });
+                    break;
+                case "win.resize":
+                    // pointerdown in the page's outer 8px edge strip — the
+                    // webview child owns WM_NCHITTEST (runtime ≥155), so JS
+                    // detects the zone and we enter the native modal sizing
+                    // loop directly (zone = HTLEFT..HTBOTTOMRIGHT)
+                    Dispatcher.Invoke(() =>
+                    {
+                        if (WindowState == WindowState.Maximized) return;
+                        ReleaseCapture();
+                        SendMessage(new System.Windows.Interop.WindowInteropHelper(this).Handle,
+                            WM_NCLBUTTONDOWN, (IntPtr)root.GetProperty("zone").GetInt32(), IntPtr.Zero);
+                    });
+                    break;
+                case "win.flash":
+                    // turn ended / permission waiting while unfocused — flash
+                    // the taskbar button until the user brings us forward
+                    Dispatcher.Invoke(() =>
+                    {
+                        if (IsActive) return;
+                        var fw = new FLASHWINFO { cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<FLASHWINFO>(),
+                            hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle,
+                            dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG, uCount = 0, dwTimeout = 0 };
+                        FlashWindowEx(ref fw);
+                    });
+                    break;
+                case "win.title":
+                    Dispatcher.Invoke(() =>
+                    {
+                        var t = root.GetProperty("title").GetString() ?? "NOtANide";
+                        Title = t.Length > 80 ? t[..80] + "…" : t;
                     });
                     break;
                 case "exit":
@@ -591,6 +789,14 @@ public partial class MainWindow : Window
     private static extern bool ReleaseCapture();
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct FLASHWINFO
+    {
+        public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout;
+    }
+    private const uint FLASHW_TRAY = 0x00000002, FLASHW_TIMERNOFG = 0x0000000C;
     private const uint WM_NCLBUTTONDOWN = 0xA1;
     private const int HTCAPTION = 2;
 

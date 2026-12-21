@@ -9,8 +9,13 @@ public static class Paths
     public static string Roaming => Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
     public static string Local => Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
 
-    // Our own writable data dir.
-    public static string AppData { get; } = Path.Combine(Roaming, "NOtANide");
+    // Our own writable data dir. NOTANIDE_APPDATA relocates the whole root
+    // (state/logs/webview2) — lets a second test instance run parallel to a
+    // live one without fighting over the webview profile lock.
+    public static string AppData { get; } =
+        !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NOTANIDE_APPDATA"))
+            ? Environment.GetEnvironmentVariable("NOTANIDE_APPDATA")!
+            : Path.Combine(Roaming, "NOtANide");
     public static string LogsDir { get; } = Path.Combine(AppData, "logs");
     public static string StateFile { get; } = Path.Combine(AppData, "state.json");
     public static string WebViewUserData { get; } = Path.Combine(AppData, "webview2");

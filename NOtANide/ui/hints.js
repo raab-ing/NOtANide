@@ -15,7 +15,7 @@ const Hints = {
     this.markSeen(id);
     const h = el("div", "hint " + (o.place === "up" ? "up" : "down"));
     h.innerHTML =
-      `<button class="hx" title="Dismiss">×</button>` +
+      `<button class="hx" title="Dismiss">${I('x')}</button>` +
       `<div class="ht">${esc(o.title)}</div>` +
       `<div class="hd">${o.text}</div>`;
     document.body.appendChild(h);
@@ -92,7 +92,12 @@ const Hints = {
       const cw = card.offsetWidth * z, ch = card.offsetHeight * z;
       let x = Math.max(8, Math.min(r.left, window.innerWidth - cw - 12));
       let y = r.bottom + 14;
-      if (y + ch > window.innerHeight - 8) y = Math.max(44, r.top - ch - 14);
+      const below = y + ch <= window.innerHeight - 8;
+      if (!below) y = Math.max(44, r.top - ch - 14);
+      card.classList.toggle("flip", !below);
+      // arrow points at the anchor center, clamped inside the card
+      card.style.setProperty("--ax",
+        Math.max(12, Math.min(r.left + r.width / 2 - x - 5, cw - 26)) + "px");
       card.style.left = x / z + "px";
       card.style.top = y / z + "px";
       card.querySelector(".t-skip").onclick = () => { this.markSeen(id); cleanup(); };

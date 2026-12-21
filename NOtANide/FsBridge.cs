@@ -102,6 +102,46 @@ public static class FsBridge
     private static string Cap(string s) =>
         s.Length > 64 * 1024 ? s[..(64 * 1024)] + "\n…(truncated)" : s;
 
+    // Run `ssh -T -o BatchMode=yes <target> <remoteCmd>` — agent auth only
+    // (KeeAgent), never a password prompt that would hang the bridge.
+    public static async Task<ExecResult> RemoteExec(string target, string remoteCmd, int timeoutMs = 15000)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            // wsl:<distro> targets run the command inside a WSL distro
+            // through wsl.exe instead of ssh — same stdout contract.
+            var wsl = target.StartsWith("wsl:", StringComparison.OrdinalIgnoreCase);
+            using var p = new Process();
+            p.StartInfo = new ProcessStartInfo(
+                wsl ? @"C:\Windows\System32\wsl.exe" : @"C:\Windows\System32\OpenSSH\ssh.exe",
+                wsl ? $"-d {target[4..]} -- {remoteCmd}"
+                    : $"-T -o BatchMode=yes -o ConnectTimeout=10 {target} \"{remoteCmd.Replace("\"", "\\\"")}\"")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            p.Start();
+            var so = p.StandardOutput.ReadToEndAsync();
+            var se = p.StandardError.ReadToEndAsync();
+            var exited = await Task.Run(() => p.WaitForExit(timeoutMs));
+            if (!exited)
+            {
+                try { p.Kill(true); } catch { }
+                return new ExecResult(-1, Cap(await so), Cap(await se), true, (int)sw.ElapsedMilliseconds);
+            }
+            return new ExecResult(p.ExitCode, Cap(await so), Cap(await se), false, (int)sw.ElapsedMilliseconds);
+        }
+        catch (Exception e)
+        {
+            return new ExecResult(-1, "", e.Message, false, (int)sw.ElapsedMilliseconds);
+        }
+    }
+
     private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
 
     public sealed record HttpResult(int Status, string Body);

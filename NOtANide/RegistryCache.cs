@@ -13,7 +13,7 @@ public static class RegistryCache
 
     public sealed record RegEntry(
         string Name, string Title, string Desc, string Ver,
-        bool IsHttp, string Entry, string Cat);
+        bool IsHttp, string Entry, string Cat, string Meta);
 
     private static SqliteConnection Open()
     {
@@ -29,6 +29,15 @@ public static class RegistryCache
             )
             """;
         mk.ExecuteNonQuery();
+        // Enrichment column (repo/icon/site/pkg/published) — added later;
+        // guarded ALTER so older caches upgrade in place.
+        try
+        {
+            using var al = db.CreateCommand();
+            al.CommandText = "ALTER TABLE registry_cache ADD COLUMN meta TEXT";
+            al.ExecuteNonQuery();
+        }
+        catch { }
         return db;
     }
 
@@ -40,13 +49,14 @@ public static class RegistryCache
         {
             using var db = Open();
             using var cmd = db.CreateCommand();
-            cmd.CommandText = "SELECT name,title,descr,ver,is_http,entry,cat,fetched_at FROM registry_cache";
+            cmd.CommandText = "SELECT name,title,descr,ver,is_http,entry,cat,fetched_at,meta FROM registry_cache";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
                 rows.Add(new RegEntry(
                     r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3),
-                    r.GetInt32(4) != 0, r.GetString(5), r.GetString(6)));
+                    r.GetInt32(4) != 0, r.GetString(5), r.GetString(6),
+                    r.IsDBNull(8) ? "" : r.GetString(8)));
                 var t = r.GetInt64(7);
                 if (t > at) at = t;
             }
@@ -69,10 +79,10 @@ public static class RegistryCache
         using var ins = db.CreateCommand();
         ins.Transaction = tx;
         ins.CommandText = "INSERT OR REPLACE INTO registry_cache " +
-            "(name,title,descr,ver,is_http,entry,cat,fetched_at) " +
-            "VALUES ($n,$t,$d,$v,$h,$e,$c,$f)";
-        var p = new SqliteParameter[8];
-        foreach (var n in new[] { "$n", "$t", "$d", "$v", "$h", "$e", "$c", "$f" })
+            "(name,title,descr,ver,is_http,entry,cat,fetched_at,meta) " +
+            "VALUES ($n,$t,$d,$v,$h,$e,$c,$f,$m)";
+        var p = new SqliteParameter[9];
+        foreach (var n in new[] { "$n", "$t", "$d", "$v", "$h", "$e", "$c", "$f", "$m" })
         {
             var sp = ins.CreateParameter();
             sp.ParameterName = n;
@@ -84,6 +94,7 @@ public static class RegistryCache
             p[0].Value = e.Name; p[1].Value = e.Title; p[2].Value = e.Desc;
             p[3].Value = e.Ver; p[4].Value = e.IsHttp ? 1 : 0;
             p[5].Value = e.Entry; p[6].Value = e.Cat; p[7].Value = now;
+            p[8].Value = e.Meta;
             ins.ExecuteNonQuery();
         }
         tx.Commit();

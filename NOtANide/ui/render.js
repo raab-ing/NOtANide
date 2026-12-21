@@ -6,8 +6,8 @@
 const RENDER_WINDOW = 300;
 
 const TOOL_ICONS = {
-  execute: "▶", read: "📄", edit: "✎", search: "⌕", think: "💭",
-  fetch: "⬇", switch_mode: "⇄", move: "⤳", delete: "🗑", other: "⚙",
+  execute: I("terminal"), read: I("file"), edit: I("edit"), search: I("search"), think: I("brain"),
+  fetch: I("download"), switch_mode: I("swap"), move: I("moveR"), delete: I("trash"), other: I("gear"),
 };
 
 class Block {
@@ -37,7 +37,8 @@ class PaneView {
     this.stream.prepend(this.earlier);
     this.extraWindow = 0;
     this.stick = true;
-    this.jump = el("button", "jumpbtn hidden", "↓ new");
+    this.jump = el("button", "jumpbtn hidden");
+    this.jump.innerHTML = I("arrowD") + " new";
     this.jump.title = "Jump to latest";
     this.jump.onclick = () => {
       this.stick = true;
@@ -68,8 +69,8 @@ class PaneView {
     const n = this.hiddenCount();
     const dbMore = !!this.hasOlder?.();   // more rows exist in message_nodes
     this.earlier.classList.toggle("hidden", !(n > 0 || dbMore));
-    this.earlier.textContent = n > 0 ? `▲ ${n} earlier — click to load`
-                                   : "▲ earlier history — click to load";
+    this.earlier.innerHTML = (n > 0 ? `${I('chevU')} ${n} earlier — click to load`
+                                   : `${I('chevU')} earlier history — click to load`);
   }
 
   expandWindow() {
@@ -82,6 +83,8 @@ class PaneView {
 
   add(block) {
     this.skeleton(false);
+    this.onBlock?.(block);
+    block.ts ??= Date.now();
     this.blocks.push(block);
     this.closeStreamers(block.type);
     if (this.mounted(block)) {
@@ -172,6 +175,13 @@ class PaneView {
   // ---------- per-kind rendering ----------
 
   renderBlock(b) {
+    const n = this._renderBlock(b);
+    if (n && b.ts) n.title = new Date(b.ts)
+      .toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    return n;
+  }
+
+  _renderBlock(b) {
     switch (b.type) {
       case "user": {
         const d = el("div", "blk u-msg");
@@ -179,8 +189,10 @@ class PaneView {
         for (const img of b.data.images || []) {
           const im = el("img", "att"); im.src = img; d.appendChild(im);
         }
-        for (const f of b.data.files || [])
-          d.appendChild(el("span", "u-file", "📄 " + f));
+        for (const f of b.data.files || []) {
+          const uf = el("span", "u-file"); uf.innerHTML = I("file") + " " + esc(f);
+          d.appendChild(uf);
+        }
         d.appendChild(document.createTextNode(b.data.text || ""));
         return d;
       }
@@ -223,6 +235,9 @@ class PaneView {
         if (dur && b.data.elapsedMs) dur.textContent = fmtDur(b.data.elapsedMs);
         node.classList.toggle("run", tc.status === "in_progress" || tc.status === "pending");
         node.classList.toggle("fail", tc.status === "failed");
+        // a finished/failed subagent keeps its stop button stale — drop it
+        const sstop = node.querySelector(".t-stop");
+        if (sstop && tc.status !== "in_progress" && tc.status !== "pending") sstop.remove();
         break;
       }
       case "plan": {
@@ -244,15 +259,35 @@ class PaneView {
       `<span class="tt">${esc(tc.title || tc.kind || "tool")}</span>` +
       `<span class="ts">${esc(toolSubtitle(tc))}</span>` +
       `<span class="dur">${b.data.elapsedMs ? fmtDur(b.data.elapsedMs) : ""}</span>`;
+    // running subagent → stop affordance (agentId verified against
+    // subagent/cancel param shape: {sessionId, agentId})
+    const sub = tc._meta?.["subagent_context"];
+    const running = tc.status === "in_progress" || tc.status === "pending";
+    const agentId = tc._meta?.["cognition.ai/agentId"] || sub?.runId || sub?.agentId;
+    if (sub && running && agentId && this.sess?.conn) {
+      const stop = el("button", "t-stop");
+      stop.innerHTML = I("stop");
+      stop.title = "Cancel this subagent";
+      stop.onclick = ev => {
+        ev.stopPropagation();
+        stop.disabled = true; stop.textContent = "…";
+        this.sess.conn.call("_cognition.ai/subagent/cancel",
+          { sessionId: this.sess.sessionId, agentId })
+          .catch(e => { stop.disabled = false; stop.innerHTML = I("stop"); toast("cancel: " + (e.message || e), true); });
+      };
+      d.appendChild(stop);
+    }
     if (toolDetail(tc)) {
       d.style.cursor = "pointer";
       d.title = "click for output";
+      d.insertAdjacentHTML("beforeend", `<span class="t-chev">${I('chevR')}</span>`);
       d.onclick = () => {
-        const det = $(".tdetail", d.nextSibling?.classList?.contains("tdetail") ? d.nextSibling : null);
-        if (det) { det.remove(); return; }
+        const det = d.nextElementSibling?.classList.contains("tdetail") ? d.nextElementSibling : null;
+        if (det) { det.remove(); d.classList.remove("open"); return; }
         const det2 = el("div", "tdetail");
         det2.innerHTML = toolDetailHtml(tc);
         d.after(det2);
+        d.classList.add("open");
       };
     }
     return d;
@@ -262,8 +297,8 @@ class PaneView {
     const d = el("div", "blk plan");
     const entries = b.data.entries || [];
     d.innerHTML = `<div class="ph">Plan</div>` + entries.map(e => {
-      const st = e.status === "completed" ? "☑ done"
-        : e.status === "in_progress" ? "◐ doing" : "☐";
+      const st = e.status === "completed" ? `${I('boxCheck')} done`
+        : e.status === "in_progress" ? `${I('clock')} doing` : I("box");
       const cls = e.status === "completed" ? "done" : e.status === "in_progress" ? "doing" : "";
       return `<div class="pi ${cls}"><span class="st">${st}</span><span>${esc(e.content || "")}</span></div>`;
     }).join("");

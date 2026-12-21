@@ -102,7 +102,7 @@ const Md = (() => {
           let body = m2[3];
           const task = /^\[( |x|X)\]\s+(.*)$/.exec(body);
           if (task) {
-            const chk = task[1].toLowerCase() === "x" ? "☑" : "☐";
+            const chk = I(task[1].toLowerCase() === "x" ? "boxCheck" : "box", "md-chk");
             body = `${chk} ${inline(task[2])}`;
           } else body = inline(body);
           items.push(`<li>${body}</li>`);

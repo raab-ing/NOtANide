@@ -106,6 +106,38 @@ motivated this: renderer OOM at ~3.9 GB heap on a 64 GB machine).
   (the API has no tags field) — `regRead` recomputes `cat` on every load, so
   CATS edits reclassify the whole cache without a recrawl; ordering is
   first-match, specific → broad. `regGen` token aborts stale crawls.
+  `search=` is honored on page 1 but **cursor pages drop the filter** —
+  `loadReg` re-verifies matches client-side (`matchQ`) and caps search
+  crawls at 25 pages. Enriched fields (`repository.url`, `websiteUrl`,
+  `icons[]`, `packages[]`, `publishedAt`) persist in `registry_cache.meta`
+  (JSON TEXT col, guarded `ALTER TABLE` in `RegistryCache.Open`).
+- **Library hub** (`ui/library.js`): one `.dbtools` overlay hosts
+  Skills/Subagents/MCP as tabs. Providers `{id,title,icon,subtabs,facets,
+  scan,item,drawer,...}` own data; the shell owns chrome — search box,
+  sort select (source clusters groups via stable sort), facet chips, card
+  grid, slide-in detail drawer, `reloadGen` guards racing scans.
+  `Library.setItems` is the progressive-push channel (view+gen guarded).
+  `ogBanner` lazily lifts `<meta og:image>` from repo URLs (cached in
+  `App.lib.og` via `state.set`'s `lib` key). Facades `SkillTools/SubTools/
+  McpTools.open()` → `Library.open(id)` — menu/shortcut wiring unchanged.
+- **Skills provider** (`skilltools.js`): `devin skills list --json` via
+  `shell.exec` is primary (covers `~/.agents`+`~/.claude` homes the fs scan
+  used to miss; gives provider/triggers/warnings/base_dir); fs scan still
+  runs for project+unregistered files and merges by normalized `base_dir`.
+  Skill text reads lazily at drawer-open (`ensureText`). Built-in agent
+  profiles (`subagent_general`/`subagent_explore`) are non-editable cards
+  (`text:desc` so preview still renders).
+- **Suggest tab** (`scanSuggest`): `db.promptsAll` bridge →
+  `SessionsDb.AllPrompts` mines `message_nodes` (`LIKE '%"role":"user"%'`
+  byte-scan + `ORDER BY row_id DESC LIMIT` — `json_extract` full-scans are
+  ~40s+ on 285k rows, LIKE+early-LIMIT is seconds) merged with
+  `prompt_history`, deduped. Clusters normalized prompt shapes (≥3 uses,
+  ≥2 sessions) + `TOPICS` keyword buckets (≥5, ≥3). `SYSISH` regex skips
+  agent-generated prompts (handoffs/subagent seeds repeat by design — a
+  128× "conversation to summarize" shape was the tell). 5-min `sugCache`;
+  dismiss persists in `App.lib.dismissed` + clears the cache.
+- **`db.promptsAll` returns `{content,sid,title}[]`** newest-first;
+  `PromptRow` record. JS timeout 90s — cold scans on huge DBs take ~40-60s.
 - Modes from `availableModes`: `accept-edits`(Code), `smart`, `ask`,
   `plan`, `bypass`. `App.newSession(agentType, pendingMode)` → `openPane`
   rides `pendingMode` through `Session.open` → `setMode` after attach
@@ -122,6 +154,12 @@ motivated this: renderer OOM at ~3.9 GB heap on a 64 GB machine).
   `message_nodes` filtered `created_at>=since`; two deferred `tailOnce`
   sweeps catch mid-load live chunks. `ingestTailRows` renders newest 200
   rows sync then unshifts older in idle batches (unmounted — no DOM cost).
+  mN modes are also a **rolling window**: `Session._enforceRetention` runs
+  30s after `ingestTailRows`/`turnDone`, drops everything before the newest
+  N message-groups (a group = a user/agent anchor block + its trailing
+  tools/thoughts) from `view.blocks` + DOM + dedupe maps, then `idleTrim`s —
+  live blocks (no rowId) are handled the same way since grouping is by
+  block type, not row binding.
 - WebView2 surface can lag the window on resize (dead space right/bottom):
   `SyncControllerBounds` reflects the WPF control's private
   `CoreWebView2Controller` field (found by field *type*, name-proof) and
@@ -197,18 +235,25 @@ motivated this: renderer OOM at ~3.9 GB heap on a 64 GB machine).
   retry it. Cache `_core = Web.CoreWebView2` at init — the property
   accessor is fine, TrySuspendAsync just misreports.
 - **Unified titlebar**: `WindowStyle="None"` + `WindowChrome`
-  (`CaptionHeight=0`, `ResizeBorderThickness=6` — keeps edge-resize and
+  (`CaptionHeight=0`, `ResizeBorderThickness=8` — keeps edge-resize and
   Aero Snap). The HTML `#topbar` is the caption: `app-region:drag` on it,
   `no-drag` on interactive elements only (controls stay draggable in their
-  gaps). `IsNonClientRegionSupportEnabled` is set but the runtime didn't
-  forward hits — the working path is the JS fallback: `mousedown`/`dblclick`
-  on non-control topbar → `win.drag`/`win.max` bridge → `ReleaseCapture` +
-  `SendMessage(WM_NCLBUTTONDOWN, HTCAPTION)` modal move loop (verified by
-  real SendInput drag; **CDP input can't test window drags — it never
-  moves the OS cursor**, and `screenX/Y` are CSS px so physical points
-  need a `devicePixelRatio` multiply, ~1.21 on this box). Caption buttons
-  → `win.min/win.max/win.close` → `SystemCommands`; `winState` post swaps
-  the ⬜/❐ glyph.
+  gaps). **`IsNonClientRegionSupportEnabled` must stay FALSE** — the
+  webview child covers the whole window and on runtime ≥155 it answers
+  WM_NCHITTEST itself in both modes (on=app-region, off=flat HTCLIENT);
+  WindowChrome's `ResizeBorderThickness` therefore never gets a hit.
+  ALL non-client behavior is JS-driven: `mousedown`/`dblclick` on
+  non-control topbar → `win.drag`/`win.max`; **the outer 8px is a JS
+  edge-resize zone** — `pointermove` sets `html.edge-*` cursor classes,
+  `pointerdown` (skipping interactive targets: buttons/links/`.sb-item`/
+  `.eh-card`/`.splitter`/`[draggable]`) → `win.resize` bridge →
+  `SendMessage(WM_NCLBUTTONDOWN, HT*)` modal sizing loop. Both bridge
+  paths use `ReleaseCapture` + `SendMessage` on the top-level HWND
+  (verified by real SendInput drags; **CDP input can't test window
+  drags — it never moves the OS cursor**, and `screenX/Y` are CSS px so
+  physical points need a `devicePixelRatio` multiply, ~1.21 on this box).
+  Caption buttons → `win.min/win.max/win.close` → `SystemCommands`;
+  `winState` post swaps the ⬜/❐ glyph + sets `App._winMax`.
 - **Process inspector** (`ui/memtools.js`, `#mem` topbar chip): `sys.procs`
   bridge builds Toolhelp trees rooted at every **top-most** `devin*` exe
   (our `acp` agents labeled `agent · <pane title>` via `AcpHost.AgentPids()`,
@@ -230,6 +275,65 @@ motivated this: renderer OOM at ~3.9 GB heap on a 64 GB machine).
   `fs.list/fs.read/fs.write` + `shell.exec` + `http.get` (`FsBridge.cs`,
   local-user trust, output-capped), `db.setHidden` (archive →
   `sessions.hidden`, Devin-shared state), `db.subagents`, `db.prompts`.
+- **Remote agent hosts** (`ui/remote.js`, gear → "Remote hosts…"): Devin
+  Desktop parity — `devin acp` spawned over SSH. `acp.spawn {host:{target,bin}}`
+  → AcpHost launches `ssh -T -o BatchMode=yes -o ConnectTimeout=10 <target>
+  "<bin> acp"` instead of `devin.exe acp`; the NDJSON pump is identical
+  (transport-agnostic). `-T` is required — a pty mangles the byte stream.
+  BatchMode = KeeAgent-only auth, never a blocking password prompt.
+  `remote.probe` runs `echo __ok & "bin" version || echo __nodevin` (the `&`
+  separator works in BOTH cmd and sh remotes); `remote.list` runs
+  `"bin" list --format json`. `Remote.sessions[hostId]` caches remote rows;
+  `Session.host` threads host→spawn; `paneBySid` still keys bare sids.
+  Remote-only caveats: db.tail skipped on remote lock (sessions.db is
+  remote-side), dir chip → toast not Explorer, rename needs attached wire
+  (local db fallback would miss). Sidebar groups render per host with server icon (I()),
+  status dot (.rd up/down/nodev/probing), "+" = Remote.newSession (Popup.prompt
+  needs a REAL anchor — CtxMenu.at() ghost for menu paths).
+  **Windows remote setup (Oracle box, verified E2E 2026):** `dev-raab-ing` →
+  `dev@129.146.27.227` — Windows images have NO `opc` user (Linux convention
+  only); sshd debug reports `Invalid user` + `lookup_sid() failed: 1332` for
+  unknown accounts. Auth = dedicated file key `~/.ssh/oracle_devin` wired via
+  `IdentityFile`+`IdentitiesOnly` in `~/.ssh/config` (no KeePass needed —
+  BatchMode can't type passphrases). Admin users must use
+  `C:\ProgramData\ssh\administrators_authorized_keys` (Match Group
+  administrators in sshd_config) with `icacls /inheritance:r /grant
+  Administrators:F SYSTEM:F`. Gotchas hit: notepad saved the file as `.txt`
+  (use `Out-File -Encoding ascii`); `sshd -d` handles ONE connection then
+  exits — run it while the service is stopped, on port 22 (already open);
+  `ssh-keygen -N '""'` in bash sets passphrase to literal `""` — server then
+  logs "Accepted key / Postponed publickey" but the client dies signing
+  (BatchMode can't prompt). Server-side log lines that matter:
+  `trying public key file …` / `matching key found` / `Accepted key`.
+  Remote devin = 3000.11.228; probe `devin version` works in cmd too.
+  Probe response also carries `ver`/`os` (parsed from `devin version` +
+  `uname -sm || ver`) shown in menu descs, dot titles, and `.rm-info`.
+  **WSL hosts**: `wsl:<distro>` as target — `AcpHost.Spawn`/`FsBridge.RemoteExec`
+  route through `wsl.exe -d <distro> -- <cmd>` (same NDJSON pipe); `wsl.list`
+  bridge runs `wsl -l -q` (UTF-16 stdout → `Encoding.Unicode`) for click-to-add.
+  **Auto-reconnect** (`Session.autoReconnect`): `agentExit` on a remote pane →
+  single-flight (`_reconnecting`) chain: respawn ssh → `conn.init()` →
+  `session/load` (240 s — a cold remote agent warms its whole MCP fleet
+  before answering load). `conn` tracks `alive`/`ready` properly now —
+  `markDead()` clears both on agentExit (the old `alive` flag was set at
+  spawn-send and NEVER cleared, so it lied). `conn.ready` = init completed;
+  retries only respawn/init what's missing, so a load-timeout retry reuses
+  the live conn. **Terminal truth (verified E2E)**: bare-ssh remote sessions
+  do NOT survive agent death — sshd kills `devin acp` when the channel drops
+  and `devin list` on the remote shows zero persisted sessions, so
+  `session/load` returns `session_not_found` even after a completed prompt.
+  That error is treated as terminal: "session lost" card + `＋ new session
+  here` (transcript stays rendered). Real resume = Devin's detached
+  `acp-host` model (L3 — host binary `devin.exe` doesn't ship).
+  `remote.exec`/`remote.flist` verified live (`hostname`→`DESKTOP-JT63KUS`).
+- **Devin CLI panel** (`ui/clitools.js`, gear → "Devin CLI…" / ≡ → Panels):
+  doctor (`doctor --json` → status rows), plugins (agent wire is the rich
+  path — `{list,install,remove,refresh} {sessionId,pluginKey}` verified;
+  raw `plugins` CLI needs interactive `auth login` the IDE creds don't
+  satisfy — shown as read-only fallback), rules list/paths, update
+  (arm-then-run — it really upgrades the shared devin.exe), migrate
+  (hooks/workflows, cwd-scoped). All ops go through `shell.exec` on
+  `App.devinExe` — the real bundled binary, not a reimplementation.
 - **Focus is `App.focused` (a pane id), not `App.focusedPane`** — the
   latter never exists; `App.panes[App.focusedPane || ids[0]]` silently
   resolves to pane 0 (once wrote skill/agent files into the focused pane's
@@ -420,3 +524,16 @@ motivated this: renderer OOM at ~3.9 GB heap on a 64 GB machine).
   archived groups. Builder panel: "Edit custom filters…" → `.dbtools`
   overlay; `renderPanel()` rebuilds DOM on every change (re-query elements
   after each edit — stale refs die).
+- **Icon system** (`ui/icons.js`, loaded FIRST in index.html script order):
+  `I(name, cls?)` → inline `<svg class="ic">` string, 24×24 stroke
+  currentColor, lucide-adjacent. ~90 icons incl. vendor marks (claude asterisk
+  / gpt hex / gemini sparkle / kimi moon / glm diamond / swe bolt), levels
+  (lvl1/2/3 dots), focus corners, box/boxCheck. EVERY former emoji/glyph icon
+  was swept to I() (PANE_HTML, tool rows, menu `icon:` fields, chips, carets,
+  close ✕'s, remote server/wsl marks, model-vendor icons). Kept as text:
+  `— · … ↑ ↓ ↵ → × +` in prose/kbd/labels and `● ○ ◐` color-classed status
+  dots. Rules for new code: menu items take `icon: I('name')` (Popup renders
+  it via innerHTML); buttons made with `el()` need `.innerHTML = I(...)` (el
+  sets textContent); template literals interpolate `${I('x')}` directly —
+  icons.js must stay first in script order since PANE_HTML/static maps eval
+  I() at file load. Sizes live in the `.ic` block at the bottom of app.css.

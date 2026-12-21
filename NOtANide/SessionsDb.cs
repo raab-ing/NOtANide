@@ -1,5 +1,6 @@
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace NOtANide;
@@ -325,6 +326,84 @@ public static class SessionsDb
         }
         catch { }
         return rows;
+    }
+
+    public sealed record PromptRow(string Content, string Sid, string Title);
+
+    // Cross-session prompt corpus — the Library "suggest a skill" miner
+    // clusters these to find recurring workflows. prompt_history is sparse
+    // (composer recall only); the real corpus is user-role message_nodes.
+    // Newest-first; the LIKE pre-filter is a cheap byte-scan vs json_extract.
+    public static List<PromptRow> AllPrompts(int limit = 1000)
+    {
+        var rows = new List<PromptRow>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var db = OpenReadDb();
+            // user prompts stored as message nodes — DESC+LIMIT stops the
+            // LIKE scan once enough newest matches are collected
+            using (var cmd = db.CreateCommand())
+            {
+                cmd.CommandText = "SELECT m.chat_message, m.session_id, COALESCE(s.title,'') " +
+                    "FROM message_nodes m LEFT JOIN sessions s ON s.id = m.session_id " +
+                    "WHERE m.chat_message LIKE '%\"role\":\"user\"%' " +
+                    "OR m.chat_message LIKE '%\"role\": \"user\"%' " +
+                    "ORDER BY m.row_id DESC LIMIT $lim";
+                cmd.Parameters.AddWithValue("$lim", limit * 3);   // tool-result/system rows sneak past LIKE
+                cmd.CommandTimeout = 60;
+                using var r = cmd.ExecuteReader();
+                while (r.Read() && rows.Count < limit)
+                {
+                    var content = ExtractUserText(r.GetString(0));
+                    if (content.Length < 8 || !seen.Add(content)) continue;
+                    rows.Add(new PromptRow(content, r.GetString(1), r.GetString(2)));
+                }
+            }
+            // composer history is a distinct source — merge anything it adds
+            using (var cmd2 = db.CreateCommand())
+            {
+                cmd2.CommandText = "SELECT ph.content, ph.session_id, COALESCE(s.title,'') " +
+                    "FROM prompt_history ph LEFT JOIN sessions s ON s.id = ph.session_id " +
+                    "WHERE ph.is_shell = 0 ORDER BY ph.id DESC LIMIT $lim";
+                cmd2.Parameters.AddWithValue("$lim", limit);
+                cmd2.CommandTimeout = 5;
+                using var r2 = cmd2.ExecuteReader();
+                while (r2.Read() && rows.Count < limit * 2)
+                {
+                    var c = r2.GetString(0).Trim();
+                    if (c.Length < 8 || !seen.Add(c)) continue;
+                    rows.Add(new PromptRow(c, r2.GetString(1), r2.GetString(2)));
+                }
+            }
+        }
+        catch { }
+        return rows;
+    }
+
+    // message_nodes.chat_message is OpenAI-shaped: content is a plain string
+    // or an array of typed parts — pull the text either way.
+    private static string ExtractUserText(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var rootEl = doc.RootElement;
+            if (rootEl.TryGetProperty("role", out var roleEl) &&
+                roleEl.GetString() != "user") return "";
+            var c = rootEl.GetProperty("content");
+            if (c.ValueKind == JsonValueKind.String) return c.GetString()?.Trim() ?? "";
+            if (c.ValueKind == JsonValueKind.Array)
+            {
+                var sb = new System.Text.StringBuilder();
+                foreach (var part in c.EnumerateArray())
+                    if (part.TryGetProperty("text", out var t))
+                    { if (sb.Length > 0) sb.Append(' '); sb.Append(t.GetString()); }
+                return sb.ToString().Trim();
+            }
+        }
+        catch { }
+        return "";
     }
 
     // ---------- database tools (stats + prune) ----------

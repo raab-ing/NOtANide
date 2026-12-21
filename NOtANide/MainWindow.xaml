@@ -9,7 +9,7 @@
     <WindowChrome.WindowChrome>
         <!-- borderless; the HTML topbar is the caption (app-region: drag).
              ResizeBorderThickness keeps edge-resize + Aero Snap alive. -->
-        <WindowChrome CaptionHeight="0" ResizeBorderThickness="6"
+        <WindowChrome CaptionHeight="0" ResizeBorderThickness="8"
                       UseAeroCaptionButtons="False" GlassFrameThickness="0"/>
     </WindowChrome.WindowChrome>
     <Grid>

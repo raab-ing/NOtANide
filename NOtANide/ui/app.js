@@ -12,15 +12,17 @@ const App = {
 
 const PANE_HTML = `
   <header class="p-head">
-    <span class="fico">📁</span>
+    <span class="fico">${I('folder')}</span>
     <span class="ttl"></span>
     <span class="dir"></span>
-    <span class="lock" style="display:none" title="Opened in another process — read-only live view. Take over reclaims it if that process has exited; otherwise close it there first.">🔒 locked elsewhere</span>
+    <span class="lock" style="display:none" title="Opened in another process — read-only live view. Take over reclaims it if that process has exited; otherwise close it there first.">${I('lock')} locked elsewhere</span>
     <span class="subs" style="display:none" title="Subagents spawned under this session"></span>
+    <span class="goal" style="display:none"></span>
     <span class="spacer"></span>
     <button class="take">Take over</button>
-    <button class="pop" title="Focus">▢</button>
-    <button class="x" title="Close panel">✕</button>
+    <button class="pmenu" title="Session actions">${I('dotsH')}</button>
+    <button class="pop" title="Focus">${I('focus')}</button>
+    <button class="x" title="Close panel">${I('x')}</button>
   </header>
   <div class="stream"></div>
   <footer class="composer">
@@ -31,10 +33,9 @@ const PANE_HTML = `
       <button class="cb slash" title="Commands &amp; skills (/)">/</button>
       <span class="chip mode"><span></span><span class="lbl"></span></span>
       <span class="chip dir" title="Workspace — click to open in Explorer"></span>
-      <span class="chip model" title="Model"><span class="lbl">Model</span><span class="caret">▾</span></span>
-      <span class="chip think" title="Thinking / speed"><span class="lbl">🧠</span><span class="caret">▾</span></span>
-      <span class="c-stat idle"><span class="pulse"></span><span class="slab"></span><span class="meter"><span class="bar"><span class="fill"></span></span><span class="mlab"></span></span></span>
-      <button class="c-send" title="Send">⬆</button>
+      <span class="chip model" title="Model"><span class="lbl">Model</span><span class="caret">${I('chevD')}</span></span>
+      <button class="c-stat idle" title="Context usage — click for details"><span class="cwrap"><span class="cringbox"><svg class="cring" viewBox="0 0 26 26" aria-hidden="true"><circle class="cring-bg" cx="13" cy="13" r="10"/><circle class="cring-arc" cx="13" cy="13" r="10"/></svg><span class="pulse"></span></span><span class="cpct"></span></span><span class="slab"></span></button>
+      <button class="c-send" title="Send">${I('send')}</button>
     </div>
   </footer>`;
 
@@ -43,9 +44,25 @@ App.boot = async function () {
   Sidebar.init();
   Bridge.onMessage(m => App.onHost(m));
   Bridge.send({ kind: "devinInfo" });
-  setInterval(() => Bridge.send({ kind: "memory" }), 4000);
+  setInterval(() => { if (!document.hidden) Bridge.send({ kind: "memory" }); }, 4000);
   $("#navBack").onclick = () => App.cyclePane(-1);
   $("#navFwd").onclick = () => App.cyclePane(1);
+  // right-click ‹ › → the pane list itself (the glyphs read as browser nav
+  // otherwise — this gives them a discoverable meaning)
+  const paneList = e => {
+    e.preventDefault();
+    const ids = Layout.leaves().filter(p => App.panes[p]);
+    if (!ids.length) return;
+    Popup.show(e.currentTarget, [
+      { header: "Panes" },
+      ...ids.map(id => ({
+        label: App.panes[id].title || id, icon: I("panes"),
+        checked: () => App.focused === id,
+        onClick: () => App.focusPane(id),
+      }))]);
+  };
+  $("#navBack").oncontextmenu = paneList;
+  $("#navFwd").oncontextmenu = paneList;
   $("#palette").onclick = () => App.openPalette();
   $("#act").onclick = () => {
     const ent = Object.entries(App.panes);
@@ -58,11 +75,24 @@ App.boot = async function () {
   $("#subsBtn").onclick = () => SubTools.open();
   $("#cdClose").onclick = () => AcpConsole.toggle(false);
   $("#cdClear").onclick = () => { AcpConsole.lines = []; AcpConsole.renderTail(); };
+  $("#cdQ").oninput = () => AcpConsole.renderTail();
+  $("#cdWrap").onclick = () => $("#cdBody").classList.toggle("wrap");
+  $("#cdCopy").onclick = async e => {
+    const b = e.currentTarget;
+    await navigator.clipboard.writeText($("#cdBody").innerText || "");
+    b.innerHTML = I("check");
+    setTimeout(() => { b.innerHTML = I("copy"); }, 900);
+  };
+  $$(".cd-lv").forEach(b => b.onclick = () => {
+    b.classList.toggle("on");
+    AcpConsole.lv[b.dataset.lv] = b.classList.contains("on");
+    AcpConsole.renderTail();
+  });
   $("#wMin").onclick = () => Bridge.send({ kind: "win.min" });
   $("#wMax").onclick = () => Bridge.send({ kind: "win.max" });
   $("#wCls").onclick = () => Bridge.send({ kind: "win.close" });
   $("#sbToggle").onclick = () => App.toggleSidebar();
-  const brand = $(".sb-brand");
+  const brand = $("#tbBrand");
   brand.onclick = () => App.goHome();
   brand.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); App.goHome(); } };
   // first run — optional 5-step tour; the welcome hint is the fallback for
@@ -87,6 +117,39 @@ App.boot = async function () {
   tb.addEventListener("mousedown", e => { if (e.button === 0 && capTest(e)) Bridge.send({ kind: "win.drag" }); });
   tb.addEventListener("dblclick", e => { if (capTest(e)) Bridge.send({ kind: "win.max" }); });
 
+  // Edge resize: the WebView child covers the whole window, and on runtime
+  // ≥155 it owns WM_NCHITTEST regardless of IsNonClientRegionSupportEnabled —
+  // WindowChrome's border zone never sees a hit, so edge-resize is dead.
+  // Detect the outer 8px in JS: html.edge-* class gives the resize cursor,
+  // pointerdown → win.resize → WM_NCLBUTTONDOWN with the HT zone → native
+  // modal sizing loop (same mechanism as win.drag).
+  const EDGE = 8;
+  const HTZONE = { n: 12, s: 15, w: 10, e: 11, nw: 13, ne: 14, sw: 16, se: 17 };
+  const edgeZone = e => {
+    const w = innerWidth, h = innerHeight;
+    const l = e.clientX < EDGE, r = e.clientX > w - EDGE;
+    const t = e.clientY < EDGE, b = e.clientY > h - EDGE;
+    return t && l ? "nw" : t && r ? "ne" : b && l ? "sw" : b && r ? "se"
+      : t ? "n" : b ? "s" : l ? "w" : r ? "e" : "";
+  };
+  let _edge = "";
+  document.addEventListener("pointermove", e => {
+    const z = App._winMax ? "" : edgeZone(e);
+    if (z === _edge) return;
+    _edge = z;
+    const de = document.documentElement;
+    de.className = de.className.replace(/\s*edge-\w+/g, "");
+    if (z) de.classList.add("edge-" + z);
+  }, true);
+  document.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || App._winMax) return;
+    const z = edgeZone(e);
+    if (!z) return;
+    if (e.target.closest("button,select,input,a,textarea,[contenteditable],.sb-item,.eh-card,.splitter,[draggable]")) return;
+    e.preventDefault();
+    Bridge.send({ kind: "win.resize", zone: HTZONE[z] });
+  }, true);
+
   const st = await Bridge.request("state.get").catch(() => null);
   let saved = {};
   try { saved = JSON.parse(st?.json || "{}"); } catch { saved = {}; }
@@ -102,6 +165,13 @@ App.boot = async function () {
   App.folders = saved.folders || {};     // {name: {collapsed}} — sidebar groups
   App.sbGroups = saved.sbGroups || {};   // {groupName: bool} — built-in group collapse state
   App.compactList = !!saved.compactList;
+  App.tipsHidden = !!saved.tipsHidden;
+  App.sound = saved.sound !== false;
+  App.order = saved.order || {};
+  App.cardList = !!saved.cardList;
+  App.lastSlash = saved.lastSlash || "";
+  App.lastModel = saved.lastModel || "";
+  App.remoteHosts = saved.remoteHosts || [];
   App.applyCompact = () => $("#sidebar")?.classList.toggle("compact", App.compactList);
   App.applyCompact();
   App.animFx = saved.animFx !== false;   // ambient glass/motion layer (gear → Ambient FX)
@@ -109,6 +179,7 @@ App.boot = async function () {
   App.applyFx();
   App.folderOf = saved.folderOf || {};   // {sid: folderName}
   App.parents = saved.parents || {};     // {childSid: parentSid}
+  App.lib = saved.lib || {};             // Library hub: og-image cache, dismissed suggestions
   Bridge.send({ kind: "linksExternal", value: App.linksExternal });
   // history selector: "6".."72" = hours window, "m6".."m50" = last N messages
   App.historySel = saved.historySel ??
@@ -156,15 +227,30 @@ App.boot = async function () {
   // NavigationStarting already kills them; this covers any nav it misses.
   window.addEventListener("beforeunload", () => Bridge.send({ kind: "acp.killAll" }));
 
+  // remote hosts flagged connect-on-startup — fire-and-forget probes
+  Remote.boot();
+
   // empty-state actions
   $("#ehNew").onclick = () => App.newSession();
-  $("#ehPick").onclick = e => {
+  $("#ehDensity").onclick = () => {
+    App.cardList = !App.cardList; App.saveSoon(); App.renderEmpty();
+  };
+  const browseAll = e => {
     const items = Sidebar.rows.slice(0, 200).map(r => ({
       label: r.title || baseName(r.dir) || r.id, desc: baseName(r.dir),
       onClick: () => App.openSession(r),
     }));
     if (items.length) Popup.showSearch(e.currentTarget, "Session", items);
     else App.newSession();
+  };
+  $("#ehPick").onclick = browseAll;
+  $("#ehBrowse").onclick = browseAll;
+  // tips line — dismissible once, stays dismissed
+  if (App.tipsHidden) $("#ehTips")?.classList.add("hidden");
+  $("#ehTipsX").onclick = () => {
+    App.tipsHidden = true;
+    $("#ehTips").classList.add("hidden");
+    App.saveSoon();
   };
 
   // collapse the sidebar to an icon rail only when truly cramped
@@ -230,6 +316,7 @@ App.renderEmpty = function () {
   if ($("#emptyHint").classList.contains("hidden")) return;
   App.loadSessStats();
   const grid = $("#ehGrid");
+  grid.classList.toggle("list", !!App.cardList);
   const openSids = new Set(Object.values(App.panes).map(p => p.sessionId).filter(Boolean));
   const rows = Sidebar.rows.filter(r => !r.hidden).slice(0, 12);
   // diff-render: keep one element per session so the entrance animation
@@ -276,7 +363,7 @@ App.renderEmpty = function () {
         `<div class="ec-t"><div class="ec-l"><span class="ec-tt"></span><div class="ec-d"></div></div>` +
         `<div class="ec-r"><span class="ec-time"></span><span class="ec-cost"></span></div></div>` +
         `<div class="ec-line"></div>` +
-        `<div class="ec-s"></div><span class="ec-go">›</span>`;
+        `<div class="ec-s"></div><span class="ec-go">${I('chevR')}</span>`;
       c.onclick = () => App.openSession(r);
       c.oncontextmenu = e => { e.preventDefault(); Sidebar.ctx(e, r); };
       c._sig = "";
@@ -328,7 +415,7 @@ App.onHost = function (m) {
     case "stderr": AcpConsole.log(m.pane, "err", m.line.slice(0, 1200)); break;
     case "agentExit": {
       const s = App.panes[m.pane];
-      if (s) s.onAgentExit(m.code);
+      if (s) { s.conn?.markDead?.(); s.onAgentExit(m.code); }
       break;
     }
     case "memory": {
@@ -376,6 +463,7 @@ App.onHost = function (m) {
     }
     case "winState": {
       const b = $("#wMax");
+      App._winMax = !!m.maximized;
       if (b) { b.classList.toggle("maxed", !!m.maximized); b.title = m.maximized ? "Restore" : "Maximize"; }
       break;
     }
@@ -410,13 +498,16 @@ App.updateAct = function () {
   const panes = Object.values(App.panes);
   const run = panes.filter(p => p.running).length;
   const perm = panes.reduce((n, p) => n + (p.pendingPerms ? p.pendingPerms.size : 0), 0);
+  el.classList.toggle("hasperm", !!perm);
   if (!run && !perm) { el.classList.add("hidden"); return; }
   el.classList.remove("hidden");
-  el.innerHTML = (perm ? `<span class="aperm">⚠ ${perm}</span>` : "") +
+  el.innerHTML = (perm ? `<span class="aperm"><i>${I('warn')}</i>${perm}</span>` : "") +
     (run ? `<span class="arun"><i>●</i>${run}</span>` : "");
 };
 
-// green flash on the sidebar row + home card when an unfocused session ends
+// green flash on the sidebar row + home card when an unfocused session ends,
+// plus the full attention kit: toast, chime, and a taskbar flash when the
+// window itself doesn't have focus
 App.flashDone = function (sid) {
   if (!sid) return;
   for (const n of [App._ehCards?.get(sid),
@@ -425,6 +516,32 @@ App.flashDone = function (sid) {
     n.classList.remove("done"); void n.offsetWidth; n.classList.add("done");
     setTimeout(() => n.classList.remove("done"), 2400);
   }
+  const s = Object.values(App.panes).find(p => p.sessionId === sid);
+  if (s) {
+    const dur = s.runStart ? " in " + fmtDur(Date.now() - s.runStart) : "";
+    toast(`${s.title || "Session"} — done${dur}`);
+  }
+  App.chime();
+  if (!document.hasFocus()) Bridge.send({ kind: "win.flash" });
+};
+
+// two-blip completion chime — WebAudio, no assets; gear ▸ "Completion chime"
+let _ac;
+App.chime = function () {
+  if (App.sound === false) return;
+  try {
+    _ac = _ac || new (window.AudioContext || window.webkitAudioContext)();
+    const t0 = _ac.currentTime;
+    for (const [f, dt] of [[784, 0], [1047, 0.09]]) {
+      const o = _ac.createOscillator(), g = _ac.createGain();
+      o.frequency.value = f; o.type = "sine";
+      g.gain.setValueAtTime(0.0001, t0 + dt);
+      g.gain.exponentialRampToValueAtTime(0.06, t0 + dt + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + 0.22);
+      o.connect(g); g.connect(_ac.destination);
+      o.start(t0 + dt); o.stop(t0 + dt + 0.25);
+    }
+  } catch { /* no audio device — fine */ }
 };
 
 // first-run guided tour — Hints.tour owns one-shot persistence + navigation
@@ -480,6 +597,7 @@ App.openPalette = function () {
   ];
   for (const [label, desc, fn] of cmds)
     items.push({ label: "› " + label, desc, onClick: fn });
+  items.push({ hint: `<kbd>Ctrl+K</kbd> toggle · <kbd>↑↓</kbd> navigate · <kbd>↵</kbd> select` });
   Popup.showSearch($("#palette"), "sessions & commands", items);
 };
 
@@ -490,8 +608,38 @@ App.openPalette = function () {
 // innerHTML rewrites so it's only added once.
 App._wireChrome = function (paneId, sec, sess) {
   $(".x", sec).onclick = () => App.closePane(paneId);
-  $(".pop", sec).onclick = () => App.focusPane(paneId);
+  $(".pop", sec).onclick = () => App.zoomPane(paneId);
   $(".take", sec).onclick = () => sess.takeOver();
+  $(".pmenu", sec).onclick = e => {
+    const items = [{ header: sess.title || "session" }];
+    if (sess.sessionId) {
+      items.push(
+        { label: "Steps — rewind / fork", icon: I("steps"), onClick: () => window.Steps?.open(sess) },
+        { label: "Agent config — rules / hooks / plugins", icon: I("rules"), onClick: () => WireLists?.open(sess, "rules") },
+        { label: "Rename…", icon: I("edit"), onClick: () => App.renameSession({ id: sess.sessionId, title: sess.title }, $(".ttl", sec)) },
+        { label: "Export transcript", icon: I("export"), onClick: () => App.exportSession?.(sess) },
+        { label: "Share session", icon: I("share"), onClick: async () => {
+          const r = await sess.conn.call("_cognition.ai/session/share", { sessionId: sess.sessionId }, 30000)
+            .catch(e => ({ err: String(e && e.message || e) }));
+          if (!r || r.err) { toast("share: " + (r?.err || "failed"), true); return; }
+          if (r.url) Bridge.request("clipboard.write", { text: r.url }).catch(() => {});
+          toast(r.url ? "share link copied" : "shared (id " + (r.shareId || "") + ")");
+        } },
+        { label: "Copy session id", icon: I("copy"), onClick: () => Bridge.request("clipboard.write", { text: sess.sessionId }) },
+      );
+      if (sess.conn?.alive && !sess.readOnly)
+        items.push({ label: "Fork session", icon: I("fork"), onClick: () => window.Steps?.open(sess) });
+    } else items.push({ label: "no live session", dis: true });
+    Popup.show(e.currentTarget, items);
+  };
+  const ttl = $(".ttl", sec);
+  if (ttl) ttl.ondblclick = e => {
+    e.preventDefault();
+    if (sess.sessionId) App.renameSession({ id: sess.sessionId, title: sess.title }, ttl);
+  };
+  sec.addEventListener("auxclick", e => {
+    if (e.button === 1 && e.target.closest(".x")) App.closePane(paneId);
+  });
   if (!sec._wiredFocus) {
     sec._wiredFocus = true;
     sec.addEventListener("mousedown", () => App.focusPane(paneId), true);
@@ -585,14 +733,16 @@ App.openSession = function (row) {
   App.hideEmpty();   // dismiss the home overlay for any path (incl. focus-existing)
   const existing = App.paneBySid[row.id] || App._pendingSids[row.id];
   if (existing && App.panes[existing]) { App.focusPane(existing); return; }
+  const host = row.host ? Remote.byId(row.host) : null;
+  const info = { sessionId: row.id, cwd: row.dir, title: row.title, host };
   const ids = Object.keys(App.panes);
-  if (!ids.length) return App.openPane({ sessionId: row.id, cwd: row.dir, title: row.title });
+  if (!ids.length) return App.openPane(info);
   const target = App.focused && App.panes[App.focused] ? App.focused : ids[0];
   if (App.panes[target].running) {
     toast(`"${App.panes[target].title || "Focused pane"}" is mid-turn — opened in a new pane instead`);
-    return App.openPane({ sessionId: row.id, cwd: row.dir, title: row.title });
+    return App.openPane(info);
   }
-  return App.swapPane(target, { sessionId: row.id, cwd: row.dir, title: row.title });
+  return App.swapPane(target, info);
 };
 
 App.newSession = async function (agentType, pendingMode, opts) {
@@ -617,6 +767,7 @@ App.closePane = function (paneId) {
   const sec = document.getElementById(paneId);
   sec?.remove();
   Layout.unmount(paneId);
+  if (App.zoomed === paneId) { App.zoomed = null; App.applyZoom(); }
   if (s.sessionId) delete App.paneBySid[s.sessionId];
   delete App.panes[paneId];
   if (!Object.keys(App.panes).length) {
@@ -630,10 +781,44 @@ App.closePane = function (paneId) {
 App.closeFocused = function () { if (App.focused) App.closePane(App.focused); };
 
 App.focusPane = function (paneId) {
+  // focusing elsewhere while zoomed restores the grid first
+  if (App.zoomed && App.zoomed !== paneId) { App.zoomed = null; App.applyZoom(); }
   App.focused = paneId;
-  $$(".pane").forEach(p => { p.style.outline = ""; p.classList.remove("focus"); });
+  App.panes[paneId]?.clearUnread?.();
+  Bridge.send({ kind: "win.title",
+    title: "NOtANide" + (App.panes[paneId]?.title ? " — " + App.panes[paneId].title : "") });
+  $$(".pane").forEach(p => p.classList.remove("focus"));
   const sec = document.getElementById(paneId);
-  if (sec) { sec.style.outline = "1px solid rgba(91,141,217,.25)"; sec.classList.add("focus"); }
+  if (sec) sec.classList.add("focus");
+};
+
+// ▢ focus button = tmux-style zoom: the pane fills the panes area until
+// toggled again (or focus moves to another pane). Transient — not saved.
+App.zoomPane = function (paneId) {
+  App.zoomed = App.zoomed === paneId ? null : paneId;
+  App.applyZoom();
+  if (App.zoomed) App.focusPane(paneId);
+};
+App.applyZoom = function () {
+  $("#lroot")?.classList.toggle("zm", !!App.zoomed);
+  $$(".pane").forEach(p => p.classList.toggle("zm-p", p.id === App.zoomed));
+  $$(".pane .pop").forEach(b => {
+    const on = b.closest(".pane")?.id === App.zoomed;
+    b.classList.toggle("on", on);
+    b.title = on ? "Restore layout" : "Focus — fill the window";
+  });
+  let zc = App._zc;
+  if (!zc) {
+    zc = App._zc = el("div", "zcrumb hidden");
+    zc.title = "Restore layout";
+    zc.onclick = () => { if (App.zoomed) App.zoomPane(App.zoomed); };
+    $("#panes")?.appendChild(zc);
+  }
+  zc.classList.toggle("hidden", !App.zoomed);
+  if (App.zoomed) {
+    const t = App.panes[App.zoomed]?.title || App.zoomed;
+    zc.innerHTML = `<b>${I('focus')}</b> ${esc(t)} — zoomed · click to restore`;
+  }
 };
 
 App.cyclePane = function (dir) {
@@ -720,14 +905,19 @@ App.wireDnd = function () {
 };
 
 App.deleteSession = async function (row) {
-  if (!confirm(`Delete session "${row.title || row.id}"?`)) return;
-  const sess = Object.values(App.panes).find(s => s.attached);
-  if (!sess) { toast("No ACP channel open — open any session, then delete", true); return; }
-  try {
-    await sess.conn.deleteSession(row.id);
-    toast("Deleted " + (row.title || row.id));
-    Sidebar.refreshSoon();
-  } catch (e) { toast("delete: " + e.message, true); }
+  Popup.confirm(CtxMenu.at(), {
+    title: "Delete session?",
+    body: `"${row.title || row.id}" — this removes it from sessions.db permanently.`,
+    ok: "Delete",
+  }, async () => {
+    const sess = Object.values(App.panes).find(s => s.attached);
+    if (!sess) { toast("No ACP channel open — open any session, then delete", true); return; }
+    try {
+      await sess.conn.deleteSession(row.id);
+      toast("Deleted " + (row.title || row.id));
+      Sidebar.refreshSoon();
+    } catch (e) { toast("delete: " + e.message, true); }
+  });
 };
 
 // ---------- chrome ----------
@@ -750,6 +940,8 @@ App.toggleConsole = function () {
 App.zoom = function (d) {
   App._zoom = d === 0 ? 1 : Math.min(2, Math.max(0.5, (App._zoom || 1) + d));
   document.body.style.zoom = App._zoom;
+  toast(`Zoom ${Math.round(App._zoom * 100)}%`);
+  App.saveSoon();
 };
 
 App.toggleLinksExternal = function () {
@@ -773,10 +965,7 @@ App.paste = async function () {
   inp.focus();
 };
 
-App.about = function () {
-  toast("NOtANide — a Devin agent console without the 4 GB ceiling. " +
-    "Speaks ACP directly to devin.exe. " + ($("#devinVer").textContent || ""));
-};
+App.about = function () { About.open(); };
 
 // ---------- state ----------
 
@@ -822,6 +1011,12 @@ App.setArchived = async function (row, hidden) {
 // reaches sessions loaded in an acp process — everything else writes
 // sessions.title directly (same column the wire call updates).
 App.renameSession = function (row, anchor) {
+  // remote rows only exist in the remote machine's db — a local db.rename
+  // fallback would miss; the wire rename needs the session attached here.
+  if (row.host && !Object.values(App.panes).some(s => s.sessionId === row.id && s.conn?.alive)) {
+    toast("Attach the remote session to rename it — it lives on " + (Remote.byId(row.host)?.label || "the host"), true);
+    return;
+  }
   Popup.prompt(anchor, "Rename session", async v => {
     v = (v || "").trim();
     if (!v || v === row.title) return;
@@ -843,6 +1038,21 @@ App.renameSession = function (row, anchor) {
     Sidebar.refresh();
     App.saveSoon();   // pane titles ride the panes array
   });
+};
+
+App.exportSession = async function (sess) {
+  if (!sess?.sessionId) return;
+  const r = await sess.conn.call("_cognition.ai/diagnostics/sessionExport",
+    { sessionId: sess.sessionId }, 60000).catch(e => ({ err: String(e && e.message || e) }));
+  if (!r || r.err) { toast("export failed: " + (r?.err || "no response"), true); return; }
+  const pick = await Bridge.request("fs.save", {
+    title: "Export transcript",
+    name: (sess.title || sess.sessionId).replace(/[\\/:*?"<>|]/g, "-") + ".json",
+    filter: "JSON|*.json|All files|*.*",
+  }, 120000).catch(() => null);
+  if (!pick?.path) return;
+  const w = await Bridge.request("fs.write", { path: pick.path, text: JSON.stringify(r, null, 1) }).catch(e => ({ err: String(e) }));
+  toast(w?.err ? "write failed: " + w.err : "exported → " + pick.path, !!w?.err);
 };
 
 // Folders write through to Devin's annotation store (localFolderDirectory
@@ -878,7 +1088,11 @@ App.renameFolder = function (old, anchor) {
 };
 App.deleteFolder = function (name) {
   // Devin parity: sessions survive, only the grouping goes away.
-  if (!confirm(`Delete folder "${name}"? Its sessions stay in the list.`)) return;
+  Popup.confirm(CtxMenu.at(), {
+    title: `Delete folder "${name}"?`,
+    body: "Its sessions stay in the list — only the grouping goes away.",
+    ok: "Delete",
+  }, () => {
   delete App.folders[name];
   const members = Sidebar.rows.filter(r => r.folder === name);
   const locals = Object.keys(App.folderOf || {}).filter(sid => App.folderOf[sid] === name);
@@ -889,6 +1103,7 @@ App.deleteFolder = function (name) {
     await Bridge.request("db.setFolders", { names }).catch(() => null);
     App.saveSoon(); Sidebar.refreshSoon();
   })();
+  });
 };
 App.moveToFolder = function (sid, folder) {
   App.folderOf ||= {};
@@ -945,9 +1160,17 @@ App.saveSoon = function () {
         folders: App.folders || {},
         sbGroups: App.sbGroups || {},
         animFx: App.animFx !== false,
+        sound: App.sound !== false,
         compactList: !!App.compactList,
+        order: App.order || {},
+        cardList: !!App.cardList,
+        lastSlash: App.lastSlash || "",
+        lastModel: App.lastModel || "",
+        remoteHosts: App.remoteHosts || [],
         folderOf: App.folderOf || {},
         parents: App.parents || {},
+        tipsHidden: !!App.tipsHidden,
+        lib: App.lib || {},
       }),
     });
   }, 600);
@@ -966,6 +1189,16 @@ document.addEventListener("keydown", e => {
   if (mod && e.key === "Tab") {           // Ctrl(+Shift)+Tab — cycle panes
     e.preventDefault(); App.cyclePane(e.shiftKey ? -1 : 1); return;
   }
+  if (!typing && !mod && ["PageUp", "PageDown", "Home", "End"].includes(e.key)) {
+    const st = App.panes[App.focused]?.view?.stream;
+    if (!st) return;
+    e.preventDefault();
+    if (e.key === "PageUp") st.scrollTop -= st.clientHeight * 0.9;
+    else if (e.key === "PageDown") st.scrollTop += st.clientHeight * 0.9;
+    else if (e.key === "Home") st.scrollTop = 0;
+    else st.scrollTop = st.scrollHeight;
+    return;
+  }
   if (e.key === "?" && !typing && !mod) { e.preventDefault(); Shortcuts.open(); return; }
   if (e.key === "Escape" && !typing &&
       $("#emptyHint").classList.contains("ovl")) { e.preventDefault(); App.hideEmpty(); return; }
@@ -983,6 +1216,10 @@ document.addEventListener("keydown", e => {
     case "k": e.preventDefault(); App.openPalette(); break;
     case "`": e.preventDefault(); App.toggleConsole(); break;
     case "/": e.preventDefault(); Shortcuts.open(); break;
+    // zoom is browser-convention: works even while the composer has focus
+    case "=": case "+": e.preventDefault(); App.zoom(0.1); break;
+    case "-": e.preventDefault(); App.zoom(-0.1); break;
+    case "0": e.preventDefault(); App.zoom(0); break;
   }
 });
 

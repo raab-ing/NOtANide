@@ -95,6 +95,13 @@ const Layout = {
 
   _equal(split) { const w = 1; for (let i = 0; i < split.kids.length; i++) split.size[i] = w; },
 
+  // every split node equal → the whole pane grid evens out recursively
+  _equalAll(n) {
+    if (!n || n.t !== "split") return;
+    this._equal(n);
+    for (const k of n.kids) this._equalAll(k);
+  },
+
   _collapse() {
     const walk = n => {
       if (!n || n.t !== "split") return n;
@@ -173,11 +180,24 @@ const Layout = {
       document.addEventListener("mousemove", move);
       document.addEventListener("mouseup", up);
     });
-    div.addEventListener("dblclick", () => {
+    const center = () => {
       const t = node.size[i] + node.size[i + 1];
       node.size[i] = node.size[i + 1] = t / 2;
       this.render();
       App.saveSoon();
+    };
+    div.title = "Drag to resize · double-click to center · right-click for options";
+    div.addEventListener("dblclick", center);
+    div.addEventListener("contextmenu", e => {
+      e.preventDefault();
+      CtxMenu.show(e.clientX, e.clientY, [
+        { label: "Center this divider", onClick: center },
+        { label: node.dir === "r" ? "Even out this row" : "Even out this column",
+          onClick: () => { this._equal(node); this.render(); App.saveSoon(); } },
+        { sep: true },
+        { label: "Even out all splits", onClick: () => {
+          this._equalAll(this.root); this.render(); App.saveSoon(); } },
+      ]);
     });
   },
 
@@ -203,10 +223,10 @@ const Layout = {
     // dwell timer for the drop guard — reset only when the zone changes
     if (paneEl._dzZone !== zone) { paneEl._dzZone = zone; paneEl._dzT = Date.now(); }
     const labels = moving
-      ? { l: "◧ Move left", r: "Move right ◧", t: "⬒ Move above", b: "Move below ⬒", c: "＋ Move to end" }
-      : { l: "◧ Split left", r: "Split right ◧", t: "⬒ Split above", b: "Split below ⬒", c: "＋ Add as column" };
+      ? { l: `${I('arrowL')} Move left`, r: `Move right ${I('arrowR')}`, t: `${I('arrowU')} Move above`, b: `Move below ${I('arrowD')}`, c: `${I('plus')} Move to end` }
+      : { l: `${I('pane')} Split left`, r: `Split right ${I('pane')}`, t: `${I('rows')} Split above`, b: `Split below ${I('rows')}`, c: `${I('plus')} Add as column` };
     dz.className = `dz on z-${zone}`;
-    dz.textContent = labels[zone] || "";
+    dz.innerHTML = labels[zone] || "";
   },
   hideDz() { $$(".dz.on").forEach(d => d.classList.remove("on")); },
 

@@ -135,7 +135,7 @@ const Filters = (() => {
         <div class="dbt-head"><span class="dbt-title">Custom filters</span>
           <span class="dbt-path">all conditions in a filter must match</span>
           <button class="dbt-refresh" id="fltAdd" title="New filter">+ filter</button>
-          <button class="dbt-x">×</button></div>
+          <button class="dbt-x">${I('x')}</button></div>
         <div class="dbt-twrap" id="fltList" style="max-height:62vh;padding:6px 12px"></div>
       </div>`;
     document.body.appendChild(root);
@@ -153,8 +153,11 @@ const Filters = (() => {
     const host = root.querySelector("#fltList");
     host.innerHTML = "";
     const fs = App.filters || [];
-    if (!fs.length)
-      host.appendChild(el("div", "dbt-note", "No custom filters yet — “+ filter” to make one. They show up in the ⧉ sidebar filter menu."));
+    if (!fs.length) {
+      const nn = el("div", "dbt-note");
+      nn.innerHTML = `No custom filters yet — “+ filter” to make one. They show up in the ${I('filter')} sidebar filter menu.`;
+      host.appendChild(nn);
+    }
     for (const f of fs) {
       const card = el("div", "flt-card");
       // header: name + use + delete
@@ -164,7 +167,7 @@ const Filters = (() => {
       const use = el("button", "dbt-badge mcp-open", "use");
       use.title = "Apply this filter to the sidebar";
       use.onclick = () => { set({ kind: "custom", id: f.id }); root.classList.add("hidden"); };
-      const del = el("button", "dbt-x flt-del", "×");
+      const del = el("button", "dbt-x flt-del"); del.innerHTML = I("x");
       del.title = "Delete filter";
       del.onclick = () => {
         App.filters = fs.filter(x => x !== f);
@@ -210,7 +213,7 @@ const Filters = (() => {
         row.appendChild(inp);
       }
     }
-    const x = el("button", "dbt-x flt-del", "×");
+    const x = el("button", "dbt-x flt-del"); x.innerHTML = I("x");
     x.onclick = () => { f.conds = f.conds.filter(k => k !== c); save(); renderPanel(); };
     row.appendChild(x);
     return row;

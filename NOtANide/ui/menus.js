@@ -36,20 +36,29 @@ const Menus = {
         { label: "MCP servers", onClick: () => McpTools.open() },
         { label: "Skills", onClick: () => SkillTools.open() },
         { label: "Subagent profiles", onClick: () => SubTools.open() },
+        { label: "Devin CLI", desc: "doctor · plugins · update · migrate", onClick: () => CliTools.open() },
         { header: "Help" },
         { label: "Open NOtANide logs", onClick: () => Bridge.send({ kind: "openLogs" }) },
         { label: "Keyboard shortcuts", desc: "Ctrl+/", onClick: () => Shortcuts.open() },
         { label: "About NOtANide", onClick: () => App.about() },
       ]);
     };
-    $("#agentsBtn").onclick = e => Popup.show(e.currentTarget, [
-      { label: "Devin (local)", desc: "devin.exe acp", checked: true },
-      { sep: true },
-      { label: "Review agent", desc: "--agent-type review", onClick: () => App.newSession("review") },
-      { sep: true },
-      { label: "Plan session…", desc: "new session in Plan mode", onClick: () => App.newSession(null, "plan") },
-      { label: "Ask session…", desc: "new session in Ask mode", onClick: () => App.newSession(null, "ask") },
-    ]);
+    $("#agentsBtn").onclick = e => {
+      const items = [
+        { label: "Devin (local)", desc: "devin.exe acp", checked: true },
+        { sep: true },
+        { label: "Review agent", desc: "--agent-type review", onClick: () => App.newSession("review") },
+        { sep: true },
+        { label: "Plan session…", desc: "new session in Plan mode", onClick: () => App.newSession(null, "plan") },
+        { label: "Ask session…", desc: "new session in Ask mode", onClick: () => App.newSession(null, "ask") },
+      ];
+      // remote agents live in this picker too — same as Devin's session-create
+      // location selector: green hosts are selectable, dead ones are dimmed
+      if (Remote.hosts().length)
+        items.push({ sep: true }, ...Remote.menuItems(e.currentTarget, "Remote agents"),
+          { sep: true }, { label: "Remote hosts…", onClick: () => Remote.manager() });
+      Popup.show(e.currentTarget, items);
+    };
     $("#tbGear").onclick = e => Menus.gear(e.currentTarget);
   },
 
@@ -60,6 +69,10 @@ const Menus = {
       { label: "History", desc: Menus.histLabel(App.historySel), onClick: () => Menus.histMenu(anchor) },
       { sep: true },
       { label: "Refresh sessions", onClick: () => Sidebar.refresh() },
+      { label: "Remote hosts…", desc: `${(App.remoteHosts || []).length} saved — agents over SSH`,
+        onClick: () => Remote.manager() },
+      { label: "Devin CLI…", desc: "doctor · plugins · rules · update · migrate",
+        onClick: () => CliTools.open() },
       { label: "Open NOtANide logs", onClick: () => Bridge.send({ kind: "openLogs" }) },
       { sep: true },
       { label: "Agent pricing…", desc: "per-model $/1M tokens + ACU",
@@ -70,6 +83,14 @@ const Menus = {
           App.animFx = !(App.animFx !== false);
           App.applyFx(); App.saveSoon();
           toast("Ambient FX " + (App.animFx ? "on" : "off"));
+        } },
+      { label: "Completion chime", desc: "ding when a background agent finishes",
+        checked: () => App.sound !== false,
+        onClick: () => {
+          App.sound = !(App.sound !== false);
+          App.saveSoon();
+          if (App.sound) App.chime();
+          toast("Completion chime " + (App.sound ? "on" : "off"));
         } },
       { label: "About NOtANide", onClick: () => App.about() },
     ]);

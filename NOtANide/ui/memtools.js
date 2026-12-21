@@ -60,7 +60,7 @@ const MemTools = (() => {
 
   function caret(key) {
     const cg = el("i", "mem-cg");
-    cg.textContent = "▾";
+    cg.innerHTML = I("chevD");
     if (collapsed.has(key)) cg.classList.add("rot");
     cg.onclick = e => { e.stopPropagation(); toggle(key); };
     return cg;
@@ -115,11 +115,11 @@ const MemTools = (() => {
         <div class="dbt-head">
           <span class="dbt-title">Processes — everything Devin started</span>
           <span class="dbt-path" id="memNote"></span>
-          <button class="dbt-x" id="memX" title="Close">×</button>
+          <button class="dbt-x" id="memX" title="Close">${I('x')}</button>
         </div>
         <div class="dbt-twrap" id="memBody" style="max-height:60vh"><div class="dim">scanning…</div></div>
         <div class="dbt-foot">
-          <span class="dbt-note">▾ collapses a master process's subtree · orphaned tool children (their agent died but they didn't) lose the parent link and won't appear</span>
+          <span class="dbt-note">${I('chevD')} collapses a master process's subtree · orphaned tool children (their agent died but they didn't) lose the parent link and won't appear</span>
         </div>
       </div>`;
     $(".dbt-back", root).onclick = close;
@@ -147,12 +147,12 @@ const MemTools = (() => {
     const hr = el("tr");
     hr.appendChild(el("th", "", "process"));
     hr.appendChild(el("th", "r", "pid"));
-    const ramH = el("th", "r sortable" + (sortMode === "mem" ? " on" : ""),
-      "RAM" + (sortMode === "mem" ? " ▾" : ""));
+    const ramH = el("th", "r sortable" + (sortMode === "mem" ? " on" : ""));
+    ramH.innerHTML = "RAM" + (sortMode === "mem" ? " " + I("chevD") : "");
     ramH.title = "Sort by memory";
     ramH.onclick = () => { sortMode = "mem"; rerender(); };
-    const cpuH = el("th", "r sortable" + (sortMode === "cpu" ? " on" : ""),
-      "CPU" + (sortMode === "cpu" ? " ▾" : ""));
+    const cpuH = el("th", "r sortable" + (sortMode === "cpu" ? " on" : ""));
+    cpuH.innerHTML = "CPU" + (sortMode === "cpu" ? " " + I("chevD") : "");
     cpuH.title = "Sort by CPU";
     cpuH.onclick = () => { sortMode = "cpu"; rerender(); };
     hr.appendChild(ramH); hr.appendChild(cpuH);
@@ -211,7 +211,7 @@ const MemTools = (() => {
         </div>
         <div class="dbt-twrap" id="mbBody" style="max-height:60vh"><div class="dim">scanning…</div></div>
         <div class="dbt-foot">
-          <span class="dbt-note">working set = RAM currently resident · ▾ collapses a master's children · spawned tools aren't in the chip number</span>
+          <span class="dbt-note">working set = RAM currently resident · ${I('chevD')} collapses a master's children · spawned tools aren't in the chip number</span>
         </div>
       </div>`;
     $(".dbt-back", broot).onclick = bclose;

@@ -19,10 +19,17 @@ class AcpConn {
     this.waiters = new Map();
     this.notifyHandlers = new Set();
     this.alive = false;
+    this.ready = false;   // init() completed on the live process
   }
 
-  spawn(args = []) { Bridge.send({ kind: "acp.spawn", pane: this.pane, args }); this.alive = true; }
-  kill()  { Bridge.send({ kind: "acp.kill",  pane: this.pane }); this.alive = false; }
+  spawn(args = [], host = null) {
+    this.host = host || null;
+    const msg = { kind: "acp.spawn", pane: this.pane, args };
+    if (host?.target) msg.host = { target: host.target, bin: host.bin || "devin" };
+    Bridge.send(msg); this.alive = true; this.ready = false;
+  }
+  kill()  { Bridge.send({ kind: "acp.kill",  pane: this.pane }); this.alive = false; this.ready = false; }
+  markDead() { this.alive = false; this.ready = false; }
 
   sendFrame(o) { Bridge.send({ kind: "acp.send", pane: this.pane, line: JSON.stringify(o) }); }
 
@@ -62,26 +69,119 @@ class AcpConn {
     }
   }
 
-  // agent → client request. Only permission prompts get a real answer;
-  // fs/terminal are refused at capability level so should never arrive.
-  serverRequest(m) {
-    if (m.method === "session/request_permission") {
-      this.sess.onPermissionRequest(m);
-      return;
+  // agent → client requests. Declared capabilities MUST have handlers —
+  // an unanswered request hangs the agent mid-turn.
+  async serverRequest(m) {
+    const reply = (result) =>
+      this.sendFrame({ jsonrpc: "2.0", id: m.id, result });
+    const fail = (code, message) =>
+      this.sendFrame({ jsonrpc: "2.0", id: m.id, error: { code, message } });
+    try {
+      switch (m.method) {
+        case "session/request_permission":
+          this.sess.onPermissionRequest(m);
+          return;
+        case "elicitation/create":
+          this.sess.onElicitation(m, reply, fail);
+          return;
+        case "fs/read_text_file": {
+          const p = m.params || {};
+          const r = await Bridge.request("fs.read", { path: p.path });
+          if (r.err) return fail(-32602, r.err);
+          let text = r.text || "";
+          // optional 1-based line window (ACP spec)
+          if (p.line != null || p.limit != null) {
+            const lines = text.split("\n");
+            const start = Math.max(0, (p.line || 1) - 1);
+            text = lines.slice(start, p.limit != null ? start + p.limit : undefined).join("\n");
+          }
+          return reply({ content: text });
+        }
+        case "fs/write_text_file": {
+          const p = m.params || {};
+          const r = await Bridge.request("fs.write", { path: p.path, content: p.content || "" });
+          if (r.err) return fail(-32602, r.err);
+          return reply({});
+        }
+        case "_cognition.ai/clipboard/write": {
+          const p = m.params || {};
+          const r = await Bridge.request("clipboard.write", { text: p.text || "" });
+          return r.err ? fail(-32603, r.err) : reply({});
+        }
+        case "elicitation/complete":
+          // arrives as a request in some builds — acknowledge, dismiss the card
+          this.sess.onElicitationComplete?.(m.params || {});
+          return reply({});
+        default:
+          AcpConsole.log(this.pane, "in", `UNHANDLED ${m.method} ${JSON.stringify(m.params || {}).slice(0, 300)}`);
+          return fail(-32601, "unsupported");
+      }
+    } catch (e) {
+      console.error(m.method, e);
+      return fail(-32603, String(e && e.message || e));
     }
-    this.sendFrame({ jsonrpc: "2.0", id: m.id,
-      error: { code: -32601, message: "unsupported" } });
   }
 
-  respondPermission(reqId, optionId) {
+  respondPermission(reqId, optionId, revisedCommand = null) {
+    const outcome = { outcome: "selected", optionId };
+    // IDE sends the user's command revision back inside the outcome — the
+    // agent prefers it over a separate command/revise call
+    if (revisedCommand != null)
+      outcome._meta = { "cognition.ai/editableCommand": revisedCommand };
     this.sendFrame({ jsonrpc: "2.0", id: reqId,
-      result: { outcome: { outcome: "selected", optionId } } });
+      result: { outcome } });
   }
+
+  notify(method, params) {
+    this.sendFrame({ jsonrpc: "2.0", method, params });
+  }
+
+  // Capability contract mirrors Devin Desktop's local connector
+  // (extensions/windsurf/dist/acp/AGENTS.md): fs:true for subprocess agents
+  // (they delegate file ops to the client — we passthrough to disk), false
+  // for remote agents (they run on their own machine and never issue fs/*).
+  // Every _meta flag declared here MUST have a handler in serverRequest or
+  // the session — an unimplemented flag is a broken promise mid-turn.
+  // Exact key set lifted from the IDE's initialize (extension.js:
+  // clientCapabilities._meta). Omitted on purpose: clientProvidedModels
+  // (downgrades model metadata — we have no catalog to re-enrich),
+  // requestDiagnostics/editorContext/lazyEditorFiles (no editor),
+  // fastContext (teamConfig-gated), mcpAuthorizationRelay (Phase 3 relay).
+  static CAP_META = {
+    "cognition.ai/subagentSupport": true,
+    "cognition.ai/subagentControl": true,
+    "cognition.ai/multiRootWorkspace": true,
+    "cognition.ai/partialContent": true,
+    "cognition.ai/messageGrouping": true,
+    "cognition.ai/wholeUserMessages": true,
+    "cognition.ai/refTagsRaw": true,
+    "cognition.ai/groupedSessionConfigOptions": true,
+    "cognition.ai/windsurfConfigBridge": true,
+    "cognition.ai/revert": true,
+    "cognition.ai/loadStats": true,
+    "cognition.ai/mcp": true,
+    "cognition.ai/plugins": true,
+    "cognition.ai/localTools": true,
+    "cognition.ai/diagnosticsSessionExport": true,
+    "cognition.ai/toolCallQuestions": true,
+    "cognition.ai/questionAnswerRows": true,
+    "cognition.ai/browserPreview": true,
+    "cognition.ai/browserPreviewOpen": true,
+    "cognition.ai/sessionSearch": true,
+    "cognition.ai/clipboard": true,
+    "terminal_output": true,
+  };
 
   async init() {
+    const local = !this.host?.target;
     const r = await this.call("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      protocolVersion: 2,
+      clientCapabilities: {
+        fs: { readTextFile: local, writeTextFile: local },
+        elicitation: { form: {} },
+        terminal: false,
+        _meta: { ...AcpConn.CAP_META },
+      },
       clientInfo: { name: "notanide", title: "NOtANide", version: "1.0.0" },
     });
     this.caps = r?.agentCapabilities || {};
@@ -94,11 +194,16 @@ class AcpConn {
       methodId: "windsurf-api-key",
       _meta: { api_key: creds.apiKey, api_server_url: creds.apiServerUrl },
     });
+    this.ready = true;
     return r;
   }
 
-  loadSession(sessionId, cwd) {
-    return this.call("session/load", { sessionId, cwd, mcpServers: [] }, 120000);
+  loadSession(sessionId, cwd, timeoutMs) {
+    // cognition.ai/loadStats opt-in: client mints the loadId the
+    // loadStarting/loadRead/loadStats notifications are correlated by
+    const loadId = "ld" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    return this.call("session/load", { sessionId, cwd, mcpServers: [],
+      _meta: { "cognition.ai/loadId": loadId } }, timeoutMs || 120000);
   }
   newSession(cwd, additionalDirs) {
     const p = { cwd, mcpServers: [] };
@@ -139,6 +244,7 @@ class AcpConn {
 // Raw-frame debug console (View → ACP console).
 const AcpConsole = {
   lines: [],
+  lv: { out: true, in: true, err: true, bad: true },
   visible() { return !$("#consoleDrawer").classList.contains("hidden"); },
   log(pane, dir, text) {
     this.lines.push({ pane, dir, text });
@@ -147,8 +253,13 @@ const AcpConsole = {
   },
   renderTail() {
     const pane = $("#cdPane").value;
+    const q = ($("#cdQ")?.value || "").toLowerCase();
     const body = $("#cdBody");
-    const tail = this.lines.filter(l => pane === "*" || l.pane === pane).slice(-400);
+    const tail = this.lines.filter(l =>
+      (pane === "*" || l.pane === pane) &&
+      this.lv?.[l.dir] !== false &&
+      (!q || l.text.toLowerCase().includes(q) || l.pane.toLowerCase().includes(q))
+    ).slice(-400);
     body.innerHTML = tail.map(l =>
       `<div class="${l.dir === "in" ? "in" : l.dir === "err" ? "err" : "out"}">` +
       `${esc(l.pane)} ${l.dir === "in" ? "◀" : l.dir === "err" ? "⚠" : "▶"} ${esc(l.text.slice(0, 2000))}</div>`

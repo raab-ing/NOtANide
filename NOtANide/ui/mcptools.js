@@ -1,28 +1,19 @@
-// mcptools.js — MCP server manager.
-// Configured servers grouped by scope (user/project/local) with live status:
-//   ● health probe (fs.exists for paths, where.exe for names, http.get for URLs)
-//   ● "running on <pane>" when a sys.procs agent child cmdline matches
-// Per-server: enable/disable toggle, expandable detail (env, cmdline, file,
-// remove), in-place EDIT (command/args/env/disabled/rename), move/copy between
-// scopes, stdio test-spawn (real MCP initialize handshake via stdin pipe).
-// Registry browser with deduped latest versions, server-side search and
-// one-click Install ▸ scope. Import/export JSON per scope. Table ⇄ card view.
+// mcptools.js — MCP provider for the Library hub. Two subtabs:
+//   Configured — servers from user/project/local mcp_config scopes with live
+//     health probes, running-on-pane detection, edit/move/test/remove in the
+//     detail drawer, import/export JSON, add-server.
+//   Registry — modelcontextprotocol.io discovery: icon cards, category +
+//     transport chips, repo/homepage links, og:image banner in the drawer,
+//     Install ▸ scope. Crawl persists to the notanide.db registry_cache.
+// All writes go through mcp.write which REPLACES whole entries — always
+// read-modify-write {...cfg} spreads or unknown fields are lost.
 "use strict";
 
 const McpTools = (() => {
-  let root, paths, rows = [], reg = null, regTimer = null, regGen = 0, editing = null;
-  const expanded = new Set();     // "scope:name" — survives refresh
+  let paths, rows = [], reg = null, regQ = "", regTimer = null, regGen = 0;
+  let agentServers = null, agentTbody = null;
   const SCOPE_ORDER = ["user", "project", "local"];
-  let view = localStorage.getItem("mcp_view") === "cards" ? "cards" : "table";
 
-  const cfgFiles = () => {
-    const cwd = focusedCwd();
-    const files = [{ scope: "user", path: paths.devinData + "\\mcp_config.json" }];
-    if (cwd) files.push(
-      { scope: "project", path: cwd + "\\.devin\\mcp_config.json" },
-      { scope: "local", path: cwd + "\\.devin\\mcp_config.local.json" });
-    return files;
-  };
   const focusedCwd = () => {
     const s = App.panes[App.focused || Object.keys(App.panes)[0]];
     return s?.cwd || "";
@@ -31,398 +22,100 @@ const McpTools = (() => {
     const s = App.panes[paneId];
     return s ? (s.title || s.sessionId || paneId) : paneId;
   };
-  const rowKey = r => r.scope + ":" + r.name;
-  const baseName = p => (p || "").replace(/\\/g, "/").split("/").pop();
-  const escInInput = e => e.target && e.target.closest && e.target.closest("input,textarea,select");
-
-  function open() {
-    if (!root) build();
-    showOverlay(root);
-    refresh();
-  }
-
-  function build() {
-    root = el("div"); root.className = "dbtools hidden";
-    root.innerHTML = `
-      <div class="dbt-back"></div>
-      <div class="dbt-panel" role="dialog" aria-label="MCP servers" style="width:min(880px,95vw)">
-        <div class="dbt-head"><span class="dbt-title">MCP servers</span>
-          <span class="dbt-path" id="mcpSub">user + project scopes</span>
-          <button class="dbt-refresh" id="mcpView" title="Toggle card/table view">▦</button>
-          <button class="dbt-refresh" id="mcpRefresh" title="Re-read config + re-probe">↻</button>
-          <button class="dbt-x">×</button></div>
-        <div class="dbt-sec">Configured <span class="dbt-note" id="mcpCount"></span>
-          <input id="mcpFilter" class="dbt-in mcp-filter" placeholder="filter…">
-          <button class="dbt-badge mcp-open" id="mcpIoBtn" title="Import / export JSON">import · export</button></div>
-        <div id="mcpIo" class="hidden">
-          <textarea id="mcpIoText" class="dbt-in mcp-io" placeholder='paste {"mcpServers":{...}} or export output here' spellcheck="false"></textarea>
-          <div class="dbt-add" style="margin-top:6px">
-            <select id="mcpIoScope" class="dbt-in"><option value="user">user</option><option value="project">project</option><option value="local">local</option></select>
-            <button id="mcpImp" class="dbt-badge mcp-open">import → scope</button>
-            <button id="mcpExp" class="dbt-badge mcp-open">export scope → here</button>
-            <button id="mcpExpClip" class="dbt-badge mcp-open">export → clipboard</button>
-          </div>
-        </div>
-        <div class="dbt-twrap" id="mcpWrap" style="max-height:46vh"><table class="dbt-t">
-          <tbody id="mcpRows"></tbody></table></div>
-        <div class="dbt-sec">Add server</div>
-        <div class="dbt-add">
-          <input id="mcpName" placeholder="name" class="dbt-in">
-          <select id="mcpScope" class="dbt-in">
-            <option value="user">user</option><option value="project">project (.devin)</option>
-            <option value="local">project local (gitignored)</option>
-          </select>
-          <input id="mcpCmd" placeholder='stdio: npx -y some-server   ·   or https:// URL' class="dbt-in grow">
-          <button id="mcpAdd" class="dbt-prune" style="background:var(--bg4);border-color:var(--line2);color:var(--fg)">Add</button>
-        </div>
-        <div class="dbt-sec">Registry <span class="dbt-note" id="mcpRegNote">modelcontextprotocol.io — Install ▸ picks a scope</span></div>
-        <input id="mcpSearch" class="dbt-in" placeholder="search the registry…" aria-label="Search MCP registry">
-        <div id="mcpCats" class="mcp-cats"></div>
-        <div class="dbt-twrap" style="max-height:240px"><table class="dbt-t"><tbody id="mcpReg"></tbody></table></div>
-      </div>`;
-    document.body.appendChild(root);
-    const hide = () => root.classList.add("hidden");
-    $(".dbt-back", root).onclick = hide;
-    $(".dbt-x", root).onclick = hide;
-    document.addEventListener("keydown", e => {
-      if (e.key === "Escape" && root && !root.classList.contains("hidden") && !escInInput(e)) hide();
-    });
-    $("#mcpAdd", root).onclick = addServer;
-    $("#mcpRefresh", root).onclick = () => {
-      reg = null; catFilter = "";
-      Bridge.request("mcpreg.set", { list: [] }, 15000).catch(() => { });
-      refresh();
-    };
-    $("#mcpView", root).onclick = () => {
-      view = view === "cards" ? "table" : "cards";
-      localStorage.setItem("mcp_view", view);
-      $("#mcpView", root).textContent = view === "cards" ? "☰" : "▦";
-      renderRows();
-    };
-    $("#mcpView", root).textContent = view === "cards" ? "☰" : "▦";
-    $("#mcpFilter", root).oninput = renderRows;
-    $("#mcpIoBtn", root).onclick = () => $("#mcpIo", root).classList.toggle("hidden");
-    $("#mcpExp", root).onclick = () => exportScope(false);
-    $("#mcpExpClip", root).onclick = () => exportScope(true);
-    $("#mcpImp", root).onclick = importJson;
-    $("#mcpSearch", root).oninput = () => {
-      clearTimeout(regTimer);
-      regTimer = setTimeout(() => loadReg($("#mcpSearch", root).value.trim()), 300);
-    };
-  }
-
-  async function refresh() {
-    if (!paths) paths = (await Bridge.request("paths", {}, 8000).catch(() => null)) || {};
-    const files = cfgFiles();
+  const cfgFiles = () => {
     const cwd = focusedCwd();
-    $("#mcpSub", root).textContent = cwd ? "user + " + cwd.split("\\").pop() + " scopes" : "user scope only";
-    for (const o of $("#mcpScope", root).options) o.disabled = (o.value !== "user" && !cwd);
-    for (const o of $("#mcpIoScope", root).options) o.disabled = (o.value !== "user" && !cwd);
+    const files = [{ scope: "user", path: paths.devinData + "\\mcp_config.json" }];
+    if (cwd) files.push(
+      { scope: "project", path: cwd + "\\.devin\\mcp_config.json" },
+      { scope: "local", path: cwd + "\\.devin\\mcp_config.local.json" });
+    return files;
+  };
 
+  // ---------- configured scan ----------
+
+  async function cfgScan() {
+    if (!paths) paths = (await Bridge.request("paths", {}, 8000).catch(() => null)) || {};
     rows = [];
-    for (const f of files) {
+    for (const f of cfgFiles()) {
       const r = await Bridge.request("fs.read", { path: f.path }, 8000).catch(() => null);
       let servers = {};
       try { servers = JSON.parse(r?.text || "{}").mcpServers || {}; } catch { }
       for (const [name, cfg] of Object.entries(servers)) {
         const isHttp = !!cfg.url;
         rows.push({
-          name, cfg, scope: f.scope, file: f.path, isHttp,
+          kind: "cfg", name, cfg, scope: f.scope, file: f.path, isHttp,
           target: isHttp ? cfg.url : [cfg.command, ...(cfg.args || [])].join(" "),
           env: cfg.env || {}, disabled: !!cfg.disabled,
           status: "probe", statusTip: "", running: null,
+          facets: { scope: f.scope, tx: isHttp ? "http" : "stdio" },
         });
       }
     }
     rows.sort((a, b) =>
       SCOPE_ORDER.indexOf(a.scope) - SCOPE_ORDER.indexOf(b.scope) ||
       a.name.localeCompare(b.name));
-    renderRows();
-    probeAll();          // async — badges stream in
-    if (!reg) loadReg("");
+    probeAll();
+    refreshAgent();
+    return rows;
   }
 
-  // ---------- rendering ----------
+  // ---------- agent-side live view (wire: _cognition.ai/mcp/*) ----------
 
-  const visibleRows = () => {
-    const q = ($("#mcpFilter", root)?.value || "").toLowerCase();
-    return q ? rows.filter(r => (r.name + " " + r.target).toLowerCase().includes(q)) : rows;
-  };
+  async function refreshAgent() {
+    const s = App.panes[App.focused];
+    if (!(s?.sessionId && s.conn?.alive)) { agentServers = null; Library.refresh(); return; }
+    try {
+      const r = await s.conn.call("_cognition.ai/mcp/listServers", { sessionId: s.sessionId }, 15000);
+      agentServers = { servers: r?.servers || [], sess: s };
+    } catch { agentServers = { err: true, sess: s }; }
+    if (Library.isOpen()) Library.refresh();
+  }
+  window.McpAgentRefresh = () => { if (Library.isOpen()) refreshAgent(); };
 
-  function renderRows() {
-    const wrap = $("#mcpWrap", root);
-    const list = visibleRows();
-    const n = rows.length, off = rows.filter(r => r.disabled).length;
-    $("#mcpCount", root).textContent = `— ${n} configured${off ? ` · ${off} disabled` : ""}`;
-    if (view === "cards") { renderCards(wrap, list); return; }
-    wrap.innerHTML = `<table class="dbt-t"><tbody id="mcpRows"></tbody></table>`;
-    const tb = $("#mcpRows", root);
-    if (!list.length) { tb.innerHTML = '<tr><td colspan="5" class="dim" style="text-align:center">no MCP servers configured</td></tr>'; return; }
-
-    let lastScope = null;
-    for (const r of list) {
-      if (r.scope !== lastScope) {
-        lastScope = r.scope;
-        const hr = el("tr", "mem-sec");
-        const hc = el("td", "", `${r.scope} — ${r.file}`);
-        hc.colSpan = 5;
-        const op = el("button", "dbt-badge mcp-open", "open file");
-        op.title = "Open in notepad";
-        op.onclick = e => {
-          e.stopPropagation();
-          Bridge.request("shell.exec", { cmd: `start "" notepad "${r.file}"`, timeoutMs: 4000 }).catch(() => { });
+  function agentDom() {
+    const box = el("div", "lib-agentsec");
+    const s = App.panes[App.focused];
+    if (!(s?.sessionId && s.conn?.alive)) return null;
+    box.appendChild(el("div", "lib-asec-h",
+      `this agent — live view (${s.title || "focused session"})`));
+    if (agentServers === null) { box.appendChild(el("div", "dim", "loading…")); return box; }
+    if (agentServers.err) { box.appendChild(el("div", "dim", "agent view unavailable")); return box; }
+    if (!agentServers.servers.length) { box.appendChild(el("div", "dim", "no servers configured on this agent")); return box; }
+    const ST = { connected: "●", auth_required: "◐", error: "●", not_started: "○", starting: "◐" };
+    for (const sv of agentServers.servers) {
+      const row = el("div", "lib-arow");
+      const st = sv.connectionStatus || "not_started";
+      const dot = el("span", "mcp-dot " + (st === "connected" ? "up" : st === "error" || st === "auth_required" ? "dn" : "dim"), ST[st] || "○");
+      dot.title = sv.error || st;
+      row.appendChild(dot);
+      row.appendChild(el("span", "lib-an", sv.serverId));
+      row.appendChild(el("span", "dim", (sv.transport || "") + (sv.pluginKey ? " · plugin" : "")));
+      const tog = el("button", "stp-b", sv.disabled ? "Enable" : "Disable");
+      tog.onclick = async () => {
+        tog.disabled = true;
+        try {
+          await agentServers.sess.conn.call("_cognition.ai/mcp/toggleServer",
+            { sessionId: agentServers.sess.sessionId, serverId: sv.serverId, disabled: !sv.disabled });
+          refreshAgent();
+        } catch (e) { toast("toggle: " + (e.message || e), true); tog.disabled = false; }
+      };
+      row.appendChild(tog);
+      if (st === "auth_required" || st === "error") {
+        const co = el("button", "stp-b", st === "auth_required" ? "Authorize" : "Reconnect");
+        co.onclick = async () => {
+          co.disabled = true;
+          try {
+            await agentServers.sess.conn.call("_cognition.ai/mcp/connectServer",
+              { sessionId: agentServers.sess.sessionId, serverId: sv.serverId });
+            refreshAgent();
+          } catch (e) { toast("connect: " + (e.message || e), true); co.disabled = false; }
         };
-        hc.appendChild(op); hr.appendChild(hc); tb.appendChild(hr);
+        row.appendChild(co);
       }
-      tb.appendChild(mainRow(r));
-      if (expanded.has(rowKey(r))) tb.appendChild(detailRow(r));
+      box.appendChild(row);
     }
-  }
-
-  function mainRow(r) {
-    const key = rowKey(r);
-    const tr = el("tr"); if (r.disabled) tr.className = "mcp-off";
-
-    const nameTd = el("td", "t");
-    const cg = el("i", "mem-cg" + (expanded.has(key) ? "" : " rot"));
-    cg.textContent = "▾";
-    cg.onclick = e => { e.stopPropagation(); expanded.has(key) ? expanded.delete(key) : expanded.add(key); renderRows(); };
-    nameTd.appendChild(cg);
-    nameTd.appendChild(document.createTextNode(r.name));
-    if (r.running) {
-      const run = el("span", "mcp-run", "running");
-      run.title = `spawned under ${r.running}`;
-      nameTd.appendChild(run);
-    }
-    tr.appendChild(nameTd);
-
-    const tt = el("td");
-    tt.appendChild(el("span", "mcp-chip " + (r.isHttp ? "http" : "stdio"), r.isHttp ? "http" : "stdio"));
-    tr.appendChild(tt);
-
-    const tgt = el("td", "mcp-tgt", r.target || "—");
-    tgt.title = r.target || ""; tr.appendChild(tgt);
-
-    const st = el("td", "mcp-status");
-    r._st = st;
-    st.appendChild(statusBadge(r));
-    tr.appendChild(st);
-
-    const swTd = el("td", "r");
-    const sw = el("input", "mcp-sw"); sw.type = "checkbox"; sw.checked = !r.disabled;
-    sw.title = r.disabled ? "disabled — click to enable" : "enabled — click to disable";
-    sw.onchange = () => setDisabled(r, !sw.checked);
-    swTd.appendChild(sw); tr.appendChild(swTd);
-    return tr;
-  }
-
-  function renderCards(wrap, list) {
-    wrap.innerHTML = "";
-    const grid = el("div", "mcp-cards");
-    if (!list.length) { grid.innerHTML = '<div class="dim" style="padding:18px;text-align:center">no MCP servers configured</div>'; wrap.appendChild(grid); return; }
-    for (const r of list) {
-      const key = rowKey(r);
-      const card = el("div", "mcp-card" + (r.disabled ? " mcp-off" : ""));
-      const head = el("div", "mcp-ch");
-      const cg = el("i", "mem-cg" + (expanded.has(key) ? "" : " rot"));
-      cg.textContent = "▾";
-      cg.onclick = () => { expanded.has(key) ? expanded.delete(key) : expanded.add(key); renderRows(); };
-      head.appendChild(cg);
-      const nm = el("span", "mcp-cn", r.name); head.appendChild(nm);
-      if (r.running) { const run = el("span", "mcp-run", "running"); run.title = `spawned under ${r.running}`; head.appendChild(run); }
-      const sw = el("input", "mcp-sw"); sw.type = "checkbox"; sw.checked = !r.disabled;
-      sw.title = r.disabled ? "disabled" : "enabled"; sw.onchange = () => setDisabled(r, !sw.checked);
-      head.appendChild(sw);
-      card.appendChild(head);
-      const meta = el("div", "mcp-cm");
-      meta.appendChild(el("span", "mcp-chip " + (r.isHttp ? "http" : "stdio"), r.isHttp ? "http" : "stdio"));
-      meta.appendChild(el("span", "dim", r.scope));
-      meta.appendChild(statusBadge(r));
-      card.appendChild(meta);
-      const tg = el("div", "mcp-ct", r.target || "—"); tg.title = r.target || ""; card.appendChild(tg);
-      if (expanded.has(key)) {
-        const d = el("div", "mcp-cd");
-        d.appendChild(detailBox(r));
-        card.appendChild(d);
-      }
-      grid.appendChild(card);
-    }
-    wrap.appendChild(grid);
-  }
-
-  function statusBadge(r) {
-    const map = {
-      probe: ["…", "dim", "checking…"],
-      ok: ["●", "ok", "reachable"],
-      missing: ["●", "err", "command not found"],
-      unreachable: ["●", "err", "URL unreachable"],
-      unknown: ["●", "dim", "not checked"],
-    };
-    const [dot, cls, tip] = map[r.status] || map.unknown;
-    const b = el("span", "mcp-badge " + cls, dot + " " + (cls === "dim" ? "…" : r.status === "ok" ? "ok" : r.status));
-    b.title = r.statusTip || tip;
-    return b;
-  }
-
-  // ---------- detail: view ↔ edit ----------
-
-  function detailRow(r) {
-    const tr = el("tr", "mcp-det");
-    const td = el("td"); td.colSpan = 5;
-    td.appendChild(detailBox(r));
-    tr.appendChild(td);
-    return tr;
-  }
-
-  function detailBox(r) {
-    if (editing === rowKey(r)) return editForm(r);
-    const box = el("div", "mcp-detbox");
-    const mk = (label, val, mono) => {
-      const d = el("div", "mcp-kv");
-      d.append(el("span", "mcp-k", label), el("span", "mcp-v" + (mono ? " mono" : ""), val ?? "—"));
-      return d;
-    };
-    box.appendChild(mk("transport", r.isHttp ? "http" : "stdio"));
-    box.appendChild(mk(r.isHttp ? "url" : "command", r.isHttp ? r.cfg.url : r.cfg.command, true));
-    if (!r.isHttp && (r.cfg.args || []).length)
-      box.appendChild(mk("args", (r.cfg.args || []).join(" "), true));
-    if (r.cfg.cwd) box.appendChild(mk("cwd", r.cfg.cwd, true));
-    if (r.cfg.headers) box.appendChild(mk("headers", JSON.stringify(r.cfg.headers), true));
-    if (r.disabled) box.appendChild(mk("state", "disabled — new sessions won't start it"));
-
-    const envKeys = Object.keys(r.env);
-    if (envKeys.length) {
-      const e = el("div", "mcp-kv mcp-envwrap");
-      e.appendChild(el("span", "mcp-k", "env"));
-      const t = el("table", "mcp-env");
-      for (const k of envKeys) {
-        const er = el("tr");
-        er.append(el("td", "mcp-k mono", k), el("td", "mcp-v mono", r.env[k]));
-        t.appendChild(er);
-      }
-      e.appendChild(t); box.appendChild(e);
-    }
-
-    const fp = el("div", "mcp-kv");
-    fp.appendChild(el("span", "mcp-k", "file"));
-    fp.appendChild(el("span", "mcp-v mono", r.file));
-    const cp = el("button", "dbt-badge mcp-open", "copy");
-    cp.onclick = () => { navigator.clipboard?.writeText(r.file); toast("path copied"); };
-    fp.appendChild(cp);
-    box.appendChild(fp);
-
-    const actions = el("div", "mcp-detactions");
-    const ed = el("button", "dbt-badge mcp-open", "edit");
-    ed.onclick = () => { editing = rowKey(r); renderRows(); };
-    actions.appendChild(ed);
-
-    const otherScopes = SCOPE_ORDER.filter(s => s !== r.scope);
-    const mv = el("button", "dbt-badge mcp-open", "move / copy ▸");
-    mv.onclick = e => {
-      const opts = [];
-      for (const s of otherScopes) {
-        if (!focusedCwd() && s !== "user") continue;
-        opts.push({ label: `move → ${s}`, onClick: () => moveScope(r, s, false) });
-        opts.push({ label: `copy → ${s}`, onClick: () => moveScope(r, s, true) });
-      }
-      if (!opts.length) opts.push({ label: "no project cwd — only user scope", onClick: () => { } });
-      Popup.show(mv, opts);
-    };
-    actions.appendChild(mv);
-
-    if (!r.isHttp) {
-      const tst = el("button", "dbt-badge mcp-open", "test spawn");
-      tst.onclick = () => testSpawn(r, tst);
-      actions.appendChild(tst);
-    }
-
-    const rm = el("button", "dbt-badge mcp-rm", "remove server");
-    rm.onclick = () => {
-      if (rm.dataset.armed) { removeServer(r); return; }
-      rm.dataset.armed = "1"; rm.textContent = "confirm remove?"; rm.classList.add("armed");
-      setTimeout(() => { rm.dataset.armed = ""; rm.textContent = "remove server"; rm.classList.remove("armed"); }, 3000);
-    };
-    actions.appendChild(rm);
-    box.appendChild(actions);
     return box;
   }
-
-  // ---------- edit form ----------
-
-  function editForm(r) {
-    const box = el("div", "mcp-detbox mcp-edit");
-    const mkField = (label, input) => {
-      const d = el("div", "mcp-kv");
-      d.append(el("span", "mcp-k", label), input);
-      return d;
-    };
-    const inName = el("input", "dbt-in mcp-ef"); inName.value = r.name;
-    const inCmd = el("input", "dbt-in mcp-ef grow");
-    inCmd.value = r.isHttp ? r.cfg.url : r.cfg.command;
-    inCmd.placeholder = r.isHttp ? "https://…" : "command path or name";
-    const inArgs = el("input", "dbt-in mcp-ef grow");
-    if (!r.isHttp) { inArgs.value = (r.cfg.args || []).map(a => /\s/.test(a) ? `"${a}"` : a).join(" "); inArgs.placeholder = "args (space-separated, quote paths with spaces)"; }
-    const inDis = el("input", "mcp-sw"); inDis.type = "checkbox"; inDis.checked = !r.disabled;
-    inDis.title = "enabled";
-
-    box.appendChild(mkField("name", inName));
-    box.appendChild(mkField(r.isHttp ? "url" : "command", inCmd));
-    if (!r.isHttp) box.appendChild(mkField("args", inArgs));
-    const disWrap = el("div", "mcp-kv");
-    disWrap.append(el("span", "mcp-k", "enabled"), inDis);
-    box.appendChild(disWrap);
-
-    // env editor — key/value rows + add
-    const envBox = el("div", "mcp-kv mcp-envwrap");
-    envBox.appendChild(el("span", "mcp-k", "env"));
-    const envRows = el("div", "mcp-envrows");
-    const addEnvRow = (k = "", v = "") => {
-      const line = el("div", "mcp-envline");
-      const ki = el("input", "dbt-in mcp-ek"); ki.value = k; ki.placeholder = "KEY";
-      const vi = el("input", "dbt-in mcp-ev"); vi.value = v; vi.placeholder = "value";
-      const x = el("button", "dbt-badge mcp-open", "×"); x.title = "remove";
-      x.onclick = () => line.remove();
-      line.append(ki, vi, x); envRows.appendChild(line);
-    };
-    for (const k of Object.keys(r.env)) addEnvRow(k, r.env[k]);
-    addEnvRow();
-    envBox.appendChild(envRows); box.appendChild(envBox);
-
-    const actions = el("div", "mcp-detactions");
-    const save = el("button", "dbt-badge mcp-save", "save");
-    save.onclick = async () => {
-      const newName = inName.value.trim();
-      if (!newName) return toast("name required", true);
-      const entry = { ...r.cfg };                    // preserve unknown fields
-      if (r.isHttp) { entry.url = inCmd.value.trim(); delete entry.command; delete entry.args; }
-      else {
-        entry.command = inCmd.value.trim();
-        entry.args = splitArgs(inArgs.value);
-      }
-      const env = {};
-      for (const line of envRows.querySelectorAll(".mcp-envline")) {
-        const k = line.querySelector(".mcp-ek").value.trim();
-        const v = line.querySelector(".mcp-ev").value;
-        if (k) env[k] = v;
-      }
-      if (Object.keys(env).length) entry.env = env; else delete entry.env;
-      if (!inDis.checked) entry.disabled = true; else delete entry.disabled;
-      const res = await writeEntry(r.file, newName, entry);
-      if (res?.err) return toast("mcp.write: " + res.err, true);
-      if (newName !== r.name) await writeEntry(r.file, r.name, null);
-      editing = null;
-      toast(`Saved "${newName}"`);
-      refresh();
-    };
-    const cancel = el("button", "dbt-badge mcp-open", "cancel");
-    cancel.onclick = () => { editing = null; renderRows(); };
-    actions.append(save, cancel);
-    box.appendChild(actions);
-    return box;
-  }
-
-  const splitArgs = s => (s.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [])
-    .map(p => p.replace(/^["']|["']$/g, "")).filter(Boolean);
 
   // ---------- health probes + running detection ----------
 
@@ -450,7 +143,6 @@ const McpTools = (() => {
             : (rr?.stderr || "not found").slice(0, 160);
         }
       }
-      if (r._st?.isConnected) { r._st.innerHTML = ""; r._st.appendChild(statusBadge(r)); }
     });
     await Promise.allSettled(probes);
     const rp = await Bridge.request("sys.procs", {}, 15000).catch(() => null);
@@ -463,12 +155,9 @@ const McpTools = (() => {
         (k.cmdline || "").toLowerCase().replace(/\\/g, "/").includes(sig));
       if (hit) r.running = paneTitle(hit.pane);
     }
-    if (root && !root.classList.contains("hidden")) renderRows();
+    if (Library.isOpen()) Library.refresh();
   }
 
-  // a distinctive lowercase fragment of this server's command line —
-  // last two path segments of the longest arg (full paths vary by host
-  // layout; the tail is what actually appears in spawned cmdlines)
   function signature(r) {
     if (r.isHttp) { try { return new URL(r.cfg.url).hostname.toLowerCase(); } catch { return null; } }
     const cands = (r.cfg.args || []).map(a => String(a)).filter(a => a.length > 5);
@@ -479,37 +168,21 @@ const McpTools = (() => {
     return tail.toLowerCase() || null;
   }
 
-  // ---------- test spawn: real MCP initialize handshake via stdin pipe ----------
+  const STATUS_CHIP = {
+    probe: { t: "checking…", cls: "dim", tip: "probing" },
+    ok: { t: "ok", cls: "ok", tip: "reachable" },
+    missing: { t: "missing", cls: "err", tip: "command not found" },
+    unreachable: { t: "unreachable", cls: "err", tip: "URL unreachable" },
+    unknown: { t: "?", cls: "dim", tip: "not checked" },
+  };
 
-  async function testSpawn(r, btn) {
-    const cmd = (r.cfg.command || "").trim();
-    if (!cmd) return toast("no command", true);
-    btn.textContent = "testing…";
-    const init = `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"notanide","version":"1"}}}`;
-    const args = (r.cfg.args || []).map(a => /\s/.test(a) ? `"${a}"` : a).join(" ");
-    const c = /[:\\\/]/.test(cmd) ? `"${cmd}"` : cmd;
-    const full = `echo ${init} | ${c} ${args}`;
-    const res = await Bridge.request("shell.exec", { cmd: full, timeoutMs: 15000 }).catch(e => ({ err: String(e) }));
-    btn.textContent = "test spawn";
-    const out = (res?.result?.stdout || "") + (res?.result?.stderr || "");
-    const ok = /"result"|"protocolVersion"|serverInfo/i.test(out);
-    if (res?.result?.timedOut) ok || toast(`"${r.name}" — timed out (may still be alive, read-only spawn)`, true);
-    else if (ok) toast(`"${r.name}" answered the MCP handshake ✓`);
-    else toast(`"${r.name}" exit ${res?.result?.code ?? "?"} — ${(out || "no output").slice(0, 140)}`, true);
-    // surface raw output inside the detail box for inspection
-    const host = btn.closest(".mcp-detbox") || root;
-    let pre = host.querySelector(".mcp-test-out");
-    if (!pre) { pre = el("pre", "mcp-test-out"); host.appendChild(pre); }
-    pre.textContent = `$ ${r.name}\n` + (out || "(no output)").slice(0, 3000) +
-      `\nexit ${res?.result?.code ?? "?"}${res?.result?.timedOut ? " · timed out" : ""}`;
-  }
+  // ---------- writes ----------
 
-  // ---------- writes (always full-object merge — mcp.write replaces whole entries) ----------
-
-  async function writeEntry(file, name, entryOrNull) {
-    return await Bridge.request("mcp.write",
-      { path: file, servers: { [name]: entryOrNull } }, 15000).catch(e => ({ err: String(e) }));
-  }
+  const writeEntry = (file, name, entryOrNull) =>
+    Bridge.request("mcp.write", { path: file, servers: { [name]: entryOrNull } }, 15000)
+      .catch(e => ({ err: String(e) }));
+  const splitArgs = s => (s.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [])
+    .map(p => p.replace(/^["']|["']$/g, "")).filter(Boolean);
 
   async function setDisabled(r, dis) {
     const entry = { ...r.cfg };
@@ -517,9 +190,8 @@ const McpTools = (() => {
     const res = await writeEntry(r.file, r.name, entry);
     if (res?.err) return toast("mcp.write: " + res.err, true);
     toast(`${dis ? "Disabled" : "Enabled"} "${r.name}"`);
-    refresh();
+    Library.reload();
   }
-
   async function moveScope(r, target, copy) {
     const file = cfgFiles().find(f => f.scope === target)?.path;
     if (!file) return toast("no project session focused", true);
@@ -532,40 +204,21 @@ const McpTools = (() => {
       if (d?.err) return toast("moved out but source delete failed: " + d.err, true);
     }
     toast(`${copy ? "Copied" : "Moved"} "${r.name}" → ${target}`);
-    refresh();
+    Library.reload();
   }
-
   async function removeServer(r) {
     const res = await writeEntry(r.file, r.name, null);
     if (res?.err) return toast("mcp.write: " + res.err, true);
-    expanded.delete(rowKey(r)); if (editing === rowKey(r)) editing = null;
     toast(`Removed "${r.name}"`);
-    refresh();
+    Library.closeDrawer();
+    Library.reload();
   }
-
   function parseCmd(s) {
     s = s.trim();
     if (/^https?:\/\//.test(s)) return { url: s };
     const parts = splitArgs(s);
     return { command: parts[0] || "", args: parts.slice(1) };
   }
-
-  async function addServer() {
-    const name = $("#mcpName", root).value.trim();
-    const cmd = $("#mcpCmd", root).value.trim();
-    const scope = $("#mcpScope", root).value;
-    if (!name || !cmd) return toast("name + command/url required", true);
-    const dup = rows.find(r => r.name === name);
-    if (dup) return toast(`"${name}" already configured (${dup.scope})`, true);
-    const file = cfgFiles().find(f => f.scope === scope)?.path;
-    if (!file) return toast("no project session focused — pick user scope", true);
-    const r = await writeEntry(file, name, parseCmd(cmd));
-    if (r?.err) return toast("mcp.write: " + r.err, true);
-    toast(`Added MCP server "${name}" (${scope}) — new sessions pick it up`);
-    $("#mcpName", root).value = ""; $("#mcpCmd", root).value = "";
-    refresh();
-  }
-
   async function installServer(sv, scope, btn) {
     const file = cfgFiles().find(f => f.scope === scope)?.path;
     if (!file) return toast("no project session focused — pick user scope", true);
@@ -573,31 +226,243 @@ const McpTools = (() => {
       return toast(`"${sv.short}" already in ${scope}`, true);
     btn && (btn.textContent = "…");
     const r = await writeEntry(file, sv.short, sv.entry);
-    if (r?.err) return toast("mcp.write: " + r.err, true);
+    if (r?.err) { btn && (btn.textContent = "install"); return toast("mcp.write: " + r.err, true); }
     toast(`Installed "${sv.short}" (${scope}) — new sessions pick it up`);
-    refresh();
+    btn && (btn.textContent = "installed ✓");
   }
 
-  // ---------- import / export ----------
+  // ---------- configured: item meta + drawer ----------
 
-  function scopeServers(scope) {
+  const cfgItem = r => {
+    const chips = [
+      { t: r.scope, cls: "src", tip: r.file },
+      { t: r.isHttp ? "http" : "stdio", cls: "tx" },
+    ];
+    const st = STATUS_CHIP[r.status] || STATUS_CHIP.unknown;
+    chips.push({ t: st.t, cls: r.status === "ok" ? "ok" : r.status === "probe" ? "dim" : "err", tip: r.statusTip || st.tip });
+    if (r.disabled) chips.push({ t: "disabled", cls: "dim" });
+    if (r.running) chips.push({ t: "running", cls: "ok", tip: "spawned under " + r.running });
+    return {
+      title: r.name, desc: r.target, chips,
+      group: r.scope + " — " + r.file,
+      search: r.target + " " + r.file,
+    };
+  };
+
+  function cfgDrawer(r, body, foot) {
+    let editing = false;
+    const paint = () => {
+      body.innerHTML = ""; foot.innerHTML = "";
+      if (!editing) {
+        body.appendChild(Library.kv("transport", r.isHttp ? "http" : "stdio"));
+        body.appendChild(Library.kv(r.isHttp ? "url" : "command",
+          r.isHttp ? r.cfg.url : r.cfg.command, true));
+        if (!r.isHttp && (r.cfg.args || []).length)
+          body.appendChild(Library.kv("args", (r.cfg.args || []).join(" "), true));
+        if (r.cfg.cwd) body.appendChild(Library.kv("cwd", r.cfg.cwd, true));
+        if (r.cfg.headers) body.appendChild(Library.kv("headers", JSON.stringify(r.cfg.headers), true));
+        const envKeys = Object.keys(r.env);
+        if (envKeys.length) {
+          const e = el("div", "mcp-kv mcp-envwrap");
+          e.appendChild(el("span", "mcp-k", "env"));
+          const t = el("table", "mcp-env");
+          for (const k of envKeys) {
+            const er = el("tr");
+            er.append(el("td", "mcp-k mono", k), el("td", "mcp-v mono", r.env[k]));
+            t.appendChild(er);
+          }
+          e.appendChild(t); body.appendChild(e);
+        }
+        const fp = el("div", "mcp-kv");
+        fp.appendChild(el("span", "mcp-k", "config file"));
+        fp.appendChild(el("span", "mcp-v mono lib-path", r.file));
+        const ob = el("button", "dbt-badge mcp-open", "edit");
+        ob.onclick = () => Bridge.request("shell.exec",
+          { cmd: `start "" notepad "${r.file}"`, timeoutMs: 4000 }).catch(() => { });
+        fp.appendChild(ob); body.appendChild(fp);
+        if (r.disabled) body.appendChild(el("div", "lib-warn", "disabled — new sessions won't start it"));
+
+        const ed = el("button", "lib-act"); ed.innerHTML = I("edit") + " edit";
+        ed.onclick = () => { editing = true; paint(); };
+        const tg = el("button", "lib-act", r.disabled ? "enable" : "disable");
+        tg.onclick = () => setDisabled(r, !r.disabled);
+        const mv = el("button", "lib-act"); mv.innerHTML = "move " + I("chevR");
+        mv.onclick = () => {
+          const opts = [];
+          for (const s of SCOPE_ORDER) {
+            if (s === r.scope || (!focusedCwd() && s !== "user")) continue;
+            opts.push({ label: `move → ${s}`, onClick: () => moveScope(r, s, false) });
+            opts.push({ label: `copy → ${s}`, onClick: () => moveScope(r, s, true) });
+          }
+          if (!opts.length) opts.push({ label: "no project cwd — only user scope", onClick: () => { } });
+          Popup.show(mv, opts);
+        };
+        foot.append(ed, tg, mv);
+        if (!r.isHttp) {
+          const tst = el("button", "lib-act", "test spawn");
+          tst.onclick = () => testSpawn(r, tst, body);
+          foot.appendChild(tst);
+        }
+        const rm = el("button", "lib-act lib-act-rm", "remove");
+        rm.onclick = () => {
+          if (rm.dataset.armed) { removeServer(r); return; }
+          rm.dataset.armed = "1"; rm.textContent = "confirm?"; rm.classList.add("armed");
+          setTimeout(() => { rm.dataset.armed = ""; rm.textContent = "remove"; rm.classList.remove("armed"); }, 3000);
+        };
+        foot.appendChild(rm);
+      } else {
+        cfgEdit(r, body, foot, () => { editing = false; paint(); });
+      }
+    };
+    paint();
+  }
+
+  function cfgEdit(r, body, foot, done) {
+    const mk = (k, input) => { const d = el("div", "mcp-kv"); d.append(el("span", "mcp-k", k), input); return d; };
+    const inName = el("input", "dbt-in mcp-ef grow"); inName.value = r.name;
+    const inCmd = el("input", "dbt-in mcp-ef grow");
+    inCmd.value = r.isHttp ? r.cfg.url : r.cfg.command;
+    inCmd.placeholder = r.isHttp ? "https://…" : "command path or name";
+    body.appendChild(mk("name", inName));
+    body.appendChild(mk(r.isHttp ? "url" : "command", inCmd));
+    let inArgs = null;
+    if (!r.isHttp) {
+      inArgs = el("input", "dbt-in mcp-ef grow");
+      inArgs.value = (r.cfg.args || []).map(a => /\s/.test(a) ? `"${a}"` : a).join(" ");
+      inArgs.placeholder = "args (space-separated, quote paths)";
+      body.appendChild(mk("args", inArgs));
+    }
+    const envBox = el("div", "mcp-kv mcp-envwrap");
+    envBox.appendChild(el("span", "mcp-k", "env"));
+    const envRows = el("div", "mcp-envrows");
+    const addEnvRow = (k = "", v = "") => {
+      const line = el("div", "mcp-envline");
+      const ki = el("input", "dbt-in mcp-ek"); ki.value = k; ki.placeholder = "KEY";
+      const vi = el("input", "dbt-in mcp-ev"); vi.value = v; vi.placeholder = "value";
+      const x = el("button", "dbt-badge mcp-open"); x.innerHTML = I("x"); x.title = "remove";
+      x.onclick = () => line.remove();
+      line.append(ki, vi, x); envRows.appendChild(line);
+    };
+    for (const k of Object.keys(r.env)) addEnvRow(k, r.env[k]);
+    addEnvRow();
+    envBox.appendChild(envRows); body.appendChild(envBox);
+
+    const sv = el("button", "lib-act lib-act-p", "save");
+    sv.onclick = async () => {
+      const newName = inName.value.trim();
+      if (!newName) return toast("name required", true);
+      const entry = { ...r.cfg };
+      if (r.isHttp) { entry.url = inCmd.value.trim(); delete entry.command; delete entry.args; }
+      else { entry.command = inCmd.value.trim(); entry.args = splitArgs(inArgs.value); }
+      const env = {};
+      for (const line of envRows.querySelectorAll(".mcp-envline")) {
+        const k = line.querySelector(".mcp-ek").value.trim();
+        const v = line.querySelector(".mcp-ev").value;
+        if (k) env[k] = v;
+      }
+      if (Object.keys(env).length) entry.env = env; else delete entry.env;
+      const res = await writeEntry(r.file, newName, entry);
+      if (res?.err) return toast("mcp.write: " + res.err, true);
+      if (newName !== r.name) await writeEntry(r.file, r.name, null);
+      toast(`Saved "${newName}"`);
+      Library.reload();
+    };
+    const cx = el("button", "lib-act", "cancel"); cx.onclick = done;
+    foot.append(sv, cx);
+  }
+
+  async function testSpawn(r, btn, body) {
+    const cmd = (r.cfg.command || "").trim();
+    if (!cmd) return toast("no command", true);
+    btn.textContent = "testing…";
+    const init = `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"notanide","version":"1"}}}`;
+    const args = (r.cfg.args || []).map(a => /\s/.test(a) ? `"${a}"` : a).join(" ");
+    const c = /[:\\\/]/.test(cmd) ? `"${cmd}"` : cmd;
+    const res = await Bridge.request("shell.exec",
+      { cmd: `echo ${init} | ${c} ${args}`, timeoutMs: 15000 }).catch(e => ({ err: String(e) }));
+    btn.textContent = "test spawn";
+    const out = (res?.result?.stdout || "") + (res?.result?.stderr || "");
+    const ok = /"result"|"protocolVersion"|serverInfo/i.test(out);
+    if (res?.result?.timedOut) toast(`"${r.name}" — timed out (may still be alive, read-only spawn)`, true);
+    else if (ok) toast(`"${r.name}" answered the MCP handshake ✓`);
+    else toast(`"${r.name}" exit ${res?.result?.code ?? "?"} — ${(out || "no output").slice(0, 140)}`, true);
+    let pre = body.querySelector(".mcp-test-out");
+    if (!pre) { pre = el("pre", "mcp-test-out"); body.appendChild(pre); }
+    pre.textContent = `$ ${r.name}\n` + (out || "(no output)").slice(0, 3000) +
+      `\nexit ${res?.result?.code ?? "?"}${res?.result?.timedOut ? " · timed out" : ""}`;
+  }
+
+  // ---------- add / import / export (Configured bottom bar) ----------
+
+  function cfgBottom() {
+    const box = el("div", "lib-addbar");
+    const inN = el("input", "dbt-in"); inN.placeholder = "add server — name";
+    const inC = el("input", "dbt-in grow");
+    inC.placeholder = "stdio: npx -y some-server   ·   or https:// URL";
+    const sc = el("select", "dbt-in");
+    for (const s of SCOPE_ORDER) {
+      const o = el("option", "", s === "local" ? "project local (gitignored)" : s === "project" ? "project (.devin)" : "user");
+      o.value = s; o.disabled = s !== "user" && !focusedCwd();
+      sc.appendChild(o);
+    }
+    const add = el("button", "lib-act", "+ add");
+    add.onclick = async () => {
+      const name = inN.value.trim(), cmd = inC.value.trim();
+      if (!name || !cmd) return toast("name + command/url required", true);
+      if (rows.some(r => r.name === name)) return toast(`"${name}" already configured`, true);
+      const file = cfgFiles().find(f => f.scope === sc.value)?.path;
+      if (!file) return toast("no project session focused — pick user scope", true);
+      const r = await writeEntry(file, name, parseCmd(cmd));
+      if (r?.err) return toast("mcp.write: " + r.err, true);
+      toast(`Added MCP server "${name}" (${sc.value}) — new sessions pick it up`);
+      inN.value = ""; inC.value = "";
+      Library.reload();
+    };
+    const io = el("button", "lib-act", "import · export");
+    let ioRow = null;
+    io.onclick = () => {
+      if (ioRow) { ioRow.remove(); ioRow = null; return; }
+      ioRow = el("div", "lib-iorow");
+      const ta = el("textarea", "lib-ta lib-iota"); ta.spellcheck = false;
+      ta.placeholder = '{"mcpServers":{…}} — paste to import, or export into here';
+      const isc = el("select", "dbt-in");
+      for (const s of SCOPE_ORDER) {
+        const o = el("option", "", s); o.value = s;
+        o.disabled = s !== "user" && !focusedCwd();
+        isc.appendChild(o);
+      }
+      const imp = el("button", "lib-act", "import → scope");
+      const exp = el("button", "lib-act", "export scope → here");
+      const exc = el("button", "lib-act", "export → clipboard");
+      imp.onclick = () => importJson(isc.value, ta.value);
+      exp.onclick = async () => {
+        const out = {};
+        for (const r of rows) if (r.scope === isc.value) out[r.name] = r.cfg;
+        ta.value = JSON.stringify({ mcpServers: out }, null, 2);
+        toast(`${isc.value} scope exported`);
+      };
+      exc.onclick = () => exportScope(isc.value);
+      const rr = el("div", "lib-iobtns"); rr.append(isc, imp, exp, exc);
+      ioRow.append(ta, rr);
+      box.appendChild(ioRow);
+    };
+    box.append(inN, sc, inC, add, io);
+    return box;
+  }
+
+  async function exportScope(scope) {
     const out = {};
     for (const r of rows) if (r.scope === scope) out[r.name] = r.cfg;
-    return out;
+    const json = JSON.stringify({ mcpServers: out }, null, 2);
+    await navigator.clipboard?.writeText(json);
+    toast(`${scope} scope → clipboard (${Object.keys(out).length} servers)`);
   }
 
-  async function exportScope(toClip) {
-    const scope = $("#mcpIoScope", root).value;
-    const json = JSON.stringify({ mcpServers: scopeServers(scope) }, null, 2);
-    if (toClip) { await navigator.clipboard?.writeText(json); toast(`${scope} scope → clipboard (${Object.keys(scopeServers(scope)).length} servers)`); }
-    else { $("#mcpIoText", root).value = json; toast(`${scope} scope exported`); }
-  }
-
-  async function importJson() {
-    const txt = $("#mcpIoText", root).value.trim();
-    const scope = $("#mcpIoScope", root).value;
+  async function importJson(scope, txt) {
     const file = cfgFiles().find(f => f.scope === scope)?.path;
-    if (!file) return toast("no project session focused — pick user scope", true);
+    if (!file) return toast("no project session focused", true);
+    txt = (txt || "").trim();
+    if (!txt) return toast("paste JSON first", true);
     let parsed;
     try { parsed = JSON.parse(txt); } catch { return toast("invalid JSON", true); }
     const servers = parsed.mcpServers || parsed;
@@ -611,8 +476,7 @@ const McpTools = (() => {
       added++;
     }
     toast(`Imported ${added} → ${scope}${skipped ? ` · skipped ${skipped} existing` : ""}`);
-    $("#mcpIoText", root).value = "";
-    refresh();
+    Library.reload();
   }
 
   // ---------- registry ----------
@@ -644,51 +508,68 @@ const McpTools = (() => {
     for (const [c, re] of CATS) if (re.test(hay)) return c;
     return "misc";
   };
-  let catFilter = "";
+  const GENERIC_TAIL = new Set(["mcp", "server", "mcp-server", "stdio", "api"]);
+  const shortOf = n => {
+    const slug = s => (s || "").replace(/[^a-z0-9-]/gi, "-").toLowerCase();
+    const last = slug(n.split("/").pop());
+    if (!GENERIC_TAIL.has(last)) return last;
+    const org = slug(n.split("/")[0].split(".").pop());
+    return org ? org + "-" + last : last;
+  };
 
-  // registry snapshot cache — a full crawl walks ~hundreds of paged
-  // requests (the API serves every published version), so persist the
-  // deduped/latest-only list in SQLite; the remote sees a crawl ≤1/week.
   async function regRead() {
     const r = await Bridge.request("mcpreg.get", {}, 20000).catch(() => null);
     if (!r || !Array.isArray(r.rows) || !r.rows.length) return null;
     for (const s of r.rows) {
       try { s.entry = JSON.parse(s.entry || "{}"); } catch { s.entry = null; }
-      s.short = s.name.split("/").pop().replace(/[^a-z0-9-]/gi, "-").toLowerCase();
-      s.cat = catOf(s);   // stored cat is a write-time snapshot — recompute so
-    }                     // CATS edits apply to the cache without a recrawl
+      try { s.meta = JSON.parse(s.meta || "{}"); } catch { s.meta = {}; }
+      s.short = shortOf(s.name);
+      s.cat = catOf(s);
+      s.facets = { cat: s.cat, tx: s.isHttp ? "http" : "stdio" };
+    }
     return { at: (r.at || 0) * 1000, list: r.rows };
   }
   function regWrite(list) {
     const lite = list.map(s => ({
       name: s.name, title: s.title, desc: s.desc, ver: s.ver,
       isHttp: s.isHttp, entry: s.entry || {}, cat: s.cat,
+      meta: JSON.stringify(s.meta || {}),
     }));
     Bridge.request("mcpreg.set", { list: lite }, 30000).catch(() => { });
   }
 
+  let curView = "cfg";
+  async function regScan() {
+    if (!paths) paths = (await Bridge.request("paths", {}, 8000).catch(() => null)) || {};
+    regQ = (document.querySelector("#libQ")?.value || "").trim().toLowerCase();
+    if (reg) return regFilter(regQ);
+    const c = await regRead();
+    if (c && Date.now() - c.at < 7 * 864e5 && c.list.length) {
+      reg = c.list;
+      regAgeMs = Date.now() - c.at;
+      return regFilter(regQ);
+    }
+    loadReg(regQ);          // crawl — progressive setItems
+    return [];              // shimmer stays until first page lands
+  }
+
+  let regAgeMs = 0;
+  function regFilter(q) {
+    const src = reg || [];
+    const qq = (q || "").toLowerCase();
+    return qq ? src.filter(s =>
+      (s.name + " " + s.title + " " + s.desc).toLowerCase().includes(qq)) : src;
+  }
+
   async function loadReg(q) {
-    const gen = ++regGen;   // stale fetches/searches abort at next check
-    const tb = $("#mcpReg", root);
-    if (!q && reg) {        // search cleared — restore the cached list
-      renderReg(reg, "");
-      return;
-    }
-    if (!q && !reg) {
-      const c = await regRead();
-      if (c && Date.now() - c.at < 7 * 864e5 && Array.isArray(c.list) && c.list.length) {
-        reg = c.list;
-        const days = (Date.now() - c.at) / 864e5;
-        const h = days >= 1 ? Math.round(days) + "d" : Math.round(days * 24) + "h";
-        $("#mcpRegNote", root).textContent =
-          `modelcontextprotocol.io — ${reg.length} loaded (cached ${h} ago) — Install ▸ picks a scope`;
-        if (gen === regGen) renderReg(reg, q);
-        return;
-      }
-    }
-    tb.innerHTML = '<tr><td><div class="shimmer-block"></div><div class="shimmer-block" style="width:78%"></div><div class="shimmer-block" style="width:56%"></div></td></tr>';
+    const gen = ++regGen;
     const base = "https://registry.modelcontextprotocol.io/v0/servers?limit=100" +
       (q ? "&search=" + encodeURIComponent(q) : "");
+    // the API honors ?search on page 1 but cursor pages can drop it — verify
+    // matches client-side too, and cap search crawls instead of paging forever
+    const matchQ = s => !q || (s.name + " " + s.title + " " + s.desc).toLowerCase()
+      .includes(q.toLowerCase());
+    const push = list => { if (gen === regGen && curView === "reg") Library.setItems(list.filter(matchQ), "mcp", "reg"); };
     const seen = new Set();
     const list = [];
     const ingest = body => {
@@ -706,94 +587,149 @@ const McpTools = (() => {
           const pkg = (sv.packages || [])[0];
           const entry = remote?.url ? { url: remote.url }
             : pkg?.identifier ? { command: "npx", args: ["-y", pkg.identifier] } : null;
+          const meta = {
+            repo: sv.repository?.url || "",
+            site: sv.websiteUrl || "",
+            icon: (sv.icons || []).find(i => i.src)?.src || "",
+            pub: m?.publishedAt || "",
+            pkgs: (sv.packages || []).slice(0, 4).map(p => ({
+              type: p.registryType || "", id: p.identifier || "", hint: p.runtimeHint || "" })),
+          };
           list.push({
-            name, short: name.split("/").pop().replace(/[^a-z0-9-]/gi, "-").toLowerCase(),
+            kind: "reg", name, short: shortOf(name),
             title: sv.title || "", desc: sv.description || "", ver: sv.version || "",
-            isHttp: !!remote?.url, entry, cat: catOf({
-              name, title: sv.title || "", desc: sv.description || ""
-            }),
+            isHttp: !!remote?.url, entry, meta,
+            cat: catOf({ name, title: sv.title || "", desc: sv.description || "" }),
+            facets: {},
           });
         }
+        for (const s of list) s.facets = { cat: s.cat, tx: s.isHttp ? "http" : "stdio" };
         return j.metadata?.next_cursor || j.metadata?.nextCursor || "";
       } catch { return ""; }
     };
-    // follow the cursor chain — versioned rows mean sparse uniques per page,
-    // so allow many pages; progressive render keeps it feeling fast
     let url = base;
-    for (let pg = 0; pg < 2000 && url && gen === regGen; pg++) {
+    const maxPages = q ? 25 : 2000;
+    for (let pg = 0; pg < maxPages && url && gen === regGen; pg++) {
       let r = null;
       for (let attempt = 0; attempt < 3 && !r?.result?.body; attempt++) {
         if (attempt) await new Promise(res => setTimeout(res, 1500 * attempt));
         r = await Bridge.request("http.get", { url }, 30000).catch(() => null);
       }
-      if (!r?.result?.body) { window._regStall = { pg, url }; break; }
-      window._regPage = pg;
+      if (!r?.result?.body) break;
       const cur = ingest(r.result.body);
-      $("#mcpRegNote", root).textContent =
-        `modelcontextprotocol.io — ${list.length} loaded — Install ▸ picks a scope`;
-      if (pg % 20 === 0) renderReg(list, q);   // progressive render while paging
+      if (pg % 5 === 0) push(list);      // progressive render
       url = cur ? base + "&cursor=" + encodeURIComponent(cur) : "";
     }
     if (gen !== regGen) return;
-    renderReg(list, q);
-    if (!q) {
-      reg = list;
-      if (!url) regWrite(list);   // chain ended naturally — cache it
-    }
+    if (!q) { reg = list; regAgeMs = 0; }
+    push(list);
+    if (!q && !url) regWrite(list);
   }
 
-  function renderReg(list, q) {
-    const tb = $("#mcpReg", root);
-    if (!list || !list.length) {
-      tb.innerHTML = '<tr><td class="dim">' + (q ? `no matches for "${q}"` : "registry unavailable") + '</td></tr>';
-      $("#mcpCats", root).innerHTML = "";
-      return;
-    }
-    // category filter chips with counts
-    const counts = {};
-    for (const s of list) counts[s.cat] = (counts[s.cat] || 0) + 1;
-    const cats = Object.entries(counts).sort((a, b) => b[1] - a[1]);
-    const cb = $("#mcpCats", root);
-    cb.innerHTML = "";
-    const chip = (label, val) => {
-      const b = el("button", "mcp-cat" + (catFilter === val ? " on" : ""), label);
-      b.onclick = () => { catFilter = catFilter === val ? "" : val; renderReg(list, q); };
-      cb.appendChild(b);
+  const regItem = s => {
+    const chips = [
+      { t: s.cat, cls: "cat" },
+      { t: s.isHttp ? "http" : "stdio", cls: "tx" },
+    ];
+    if (s.ver) chips.push({ t: "v" + s.ver, cls: "dim" });
+    if (s.meta?.repo) chips.push({ t: "repo", cls: "src", tip: s.meta.repo });
+    return {
+      title: s.title || s.name, desc: s.desc, chips,
+      icon: s.meta?.icon || null,
+      group: s.cat,
+      search: s.name,
     };
-    chip("all " + list.length, "");
-    for (const [c, n] of cats) chip(c + " " + n, c);
-    const shown = catFilter ? list.filter(s => s.cat === catFilter) : list;
-    tb.innerHTML = "";
-    for (const s of shown) {
-      const tr = el("tr");
-      const nm = el("td", "t", s.title || s.name);
-      nm.title = s.name;
-      const de = el("td", "mcp-desc", s.desc);
-      de.title = s.desc;
-      const tp = el("td"); tp.appendChild(el("span", "mcp-chip " + (s.isHttp ? "http" : "stdio"), s.isHttp ? "http" : "stdio"));
-      const cc = el("td", "mcp-cc", s.cat);
-      tr.append(nm, de, tp, cc, el("td", "dim", s.ver));
-      const itd = el("td", "r");
-      if (s.entry) {
-        const ib = el("button", "dbt-badge mcp-open", "Install ▸");
-        ib.onclick = () => {
-          const opts = [{ label: "user", onClick: () => installServer(s, "user", ib) }];
-          if (focusedCwd()) opts.push(
-            { label: "project (.devin)", onClick: () => installServer(s, "project", ib) },
-            { label: "project local", onClick: () => installServer(s, "local", ib) });
-          Popup.show(ib, opts);
-        };
-        itd.appendChild(ib);
+  };
+
+  function regDrawer(s, body, foot) {
+    body.innerHTML = ""; foot.innerHTML = "";
+    if (s.meta?.repo) Library.ogBanner(body, s.meta.repo);
+    body.appendChild(Library.kv("registry name", s.name, true));
+    if (s.ver) body.appendChild(Library.kv("version", s.ver));
+    if (s.meta?.pub) body.appendChild(Library.kv("published", new Date(s.meta.pub).toLocaleDateString()));
+    body.appendChild(Library.kv("transport", s.isHttp ? "http (hosted)" : "stdio (local)"));
+    if (s.desc) body.appendChild(el("div", "lib-regdesc", s.desc));
+    if (s.meta?.pkgs?.length) {
+      const p = el("div", "mcp-kv mcp-envwrap");
+      p.appendChild(el("span", "mcp-k", "packages"));
+      const t = el("table", "mcp-env");
+      for (const pk of s.meta.pkgs) {
+        const tr = el("tr");
+        tr.append(el("td", "mcp-k mono", pk.type || "?"),
+          el("td", "mcp-v mono", pk.id + (pk.hint ? "  ·  " + pk.hint : "")));
+        t.appendChild(tr);
       }
-      tr.appendChild(itd);
-      tb.appendChild(tr);
+      p.appendChild(t); body.appendChild(p);
     }
-    if (catFilter) {
-      const tr = el("tr");
-      tr.appendChild(el("td", "dim", `showing ${shown.length} of ${list.length}`));
-      tb.appendChild(tr);
+    const links = el("div", "lib-links");
+    if (s.meta?.repo) links.appendChild(Library.link(s.meta.repo, "repository"));
+    if (s.meta?.site) links.appendChild(Library.link(s.meta.site, "website"));
+    links.appendChild(Library.link(
+      `https://registry.modelcontextprotocol.io/v0/servers/${encodeURIComponent(s.name)}/versions/${encodeURIComponent(s.ver || "latest")}`,
+      "registry entry"));
+    body.appendChild(links);
+
+    if (s.entry) {
+      const ib = el("button", "lib-act lib-act-p"); ib.innerHTML = "install " + I("chevR");
+      ib.onclick = () => {
+        const opts = [{ label: "user", onClick: () => installServer(s, "user", ib) }];
+        if (focusedCwd()) opts.push(
+          { label: "project (.devin)", onClick: () => installServer(s, "project", ib) },
+          { label: "project local", onClick: () => installServer(s, "local", ib) });
+        Popup.show(ib, opts);
+      };
+      foot.appendChild(ib);
     }
+    const cfg = el("button", "lib-act", "view config");
+    cfg.onclick = () => {
+      const pre = body.querySelector(".mcp-test-out") || el("pre", "mcp-test-out");
+      pre.textContent = JSON.stringify({ [s.short]: s.entry }, null, 2);
+      if (!pre.parentNode) body.appendChild(pre);
+    };
+    foot.appendChild(cfg);
   }
 
-  return { open };
+  function regTop() {
+    const n = el("div", "lib-regnote");
+    if (!reg && !regGen) return n;
+    if (reg) {
+      const d = regAgeMs / 864e5;
+      n.textContent = `modelcontextprotocol.io — ${reg.length} servers` +
+        (d > 0.04 ? ` (cached ${d >= 1 ? Math.round(d) + "d" : Math.round(d * 24) + "h"} ago — refresh to recrawl)` : "");
+    } else n.textContent = "modelcontextprotocol.io — crawling…";
+    return n;
+  }
+
+  // ---------- registration ----------
+
+  Library.register({
+    id: "mcp", title: "MCP servers", icon: "mcp", countNoun: "servers",
+    subtabs: [{ id: "cfg", label: "Configured" }, { id: "reg", label: "Registry" }],
+    facets: v => v === "reg"
+      ? [{ id: "cat", label: "category" }, { id: "tx", label: "transport" }]
+      : [{ id: "scope", label: "scope" }, { id: "tx", label: "transport" }],
+    scan: v => { curView = v; return v === "reg" ? regScan() : cfgScan(); },
+    item: it => it.kind === "reg" ? regItem(it) : cfgItem(it),
+    drawer: (it, body, foot) => it.kind === "reg" ? regDrawer(it, body, foot) : cfgDrawer(it, body, foot),
+    topDom: v => v === "reg" ? regTop() : agentDom(),
+    bottomDom: v => v === "cfg" ? cfgBottom() : null,
+    onSearch: q => {
+      if (curView !== "reg") return false;       // configured → shell filters
+      regQ = q;
+      clearTimeout(regTimer);
+      if (reg) { Library.setItems(regFilter(q), "mcp", "reg"); return true; }
+      regTimer = setTimeout(() => loadReg(q), 350);
+      return true;
+    },
+    onRefresh: () => {
+      reg = null; regGen++;
+      Bridge.request("mcpreg.set", { list: [] }, 15000).catch(() => { });
+      Library.reload();
+    },
+    empty: v => v === "reg"
+      ? "crawling the registry — first page lands shortly…"
+      : "no MCP servers configured — install from the Registry tab or + add below",
+  });
+
+  return { open: () => Library.open("mcp") };
 })();
